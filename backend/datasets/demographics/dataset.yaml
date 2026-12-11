@@ -1,0 +1,34 @@
+version: 1
+name: demographics
+title: Demographics
+description: Patient characteristics at randomization.
+source: caboodle
+stored_procedure:
+  schema: pocr
+  name: EncounterBalance
+allow_download: [owner]
+fields:
+  - name: age
+    type: number
+    column: Age
+  - name: sex
+    type: string
+    column: Sex
+  - name: race
+    type: string
+    column: Race
+  - name: ethnicity
+    type: string
+    column: Ethnicity
+  - name: primary_language
+    type: string
+    column: PreferredLanguage
+  - name: insurance
+    type: string
+    column: PayorFinancialClass
+  - name: smoking_status
+    type: string
+    column: SmokingStatus
+  - name: bmi
+    type: number
+    column: BMI

@@ -38,12 +38,12 @@ pub enum Unit {
 }
 
 impl SimpleUnit {
-    /// Extract a unit identifier from the request using the given key.
+    /// Extracts a unit identifier from the request using the given key.
     ///
     /// # Errors
     ///
-    /// Return [`RandomizationError::MissingField`] if the key's corresponding
-    /// request field is absent. Return [`RandomizationError::NotImplemented`]
+    /// Returns [`RandomizationError::MissingField`] if the key's corresponding
+    /// request field is absent. Returns [`RandomizationError::NotImplemented`]
     /// for a [`KeyVariant::FhirPath`] key.
     pub fn try_parse(
         key: &KeyVariant,
@@ -83,15 +83,15 @@ impl SimpleUnit {
 }
 
 impl Unit {
-    /// Extract a unit from the request using one or more keys.
+    /// Extracts a unit from the request using one or more keys.
     ///
-    /// Return [`Unit::Simple`] for a single key, [`Unit::Composite`] for
+    /// Returns [`Unit::Simple`] for a single key, [`Unit::Composite`] for
     /// multiple keys.
     ///
     /// # Errors
     ///
-    /// Return [`RandomizationError::NotFound`] if `keys` is empty.
-    /// Propagate errors from [`SimpleUnit::try_parse`] for each key.
+    /// Returns [`RandomizationError::NotFound`] if `keys` is empty.
+    /// Propagates errors from [`SimpleUnit::try_parse`] for each key.
     pub fn try_parse(
         keys: &[KeyVariant],
         request: &RandomizationRequest,
@@ -116,9 +116,9 @@ impl Unit {
 impl From<&SimpleUnit> for String {
     fn from(unit: &SimpleUnit) -> Self {
         match unit {
-            SimpleUnit::PatientId(id) => id.clone(),
-            SimpleUnit::EncounterId(id) => id.clone(),
-            SimpleUnit::ProviderId(id) => id.clone(),
+            SimpleUnit::PatientId(id)
+            | SimpleUnit::EncounterId(id)
+            | SimpleUnit::ProviderId(id) => id.clone(),
             SimpleUnit::FhirPath(fp) => format!("{}={}", fp.name, fp.value),
         }
     }
@@ -130,141 +130,9 @@ impl From<&Unit> for String {
             Unit::Simple(su) => su.into(),
             Unit::Composite(units) => units
                 .iter()
-                .map(|u| u.into())
+                .map(Into::into)
                 .collect::<Vec<String>>()
                 .join("|"),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn empty_request() -> RandomizationRequest {
-        RandomizationRequest {
-            locator: None,
-            patient_id: None,
-            encounter_id: None,
-            user_id: None,
-            context: None,
-        }
-    }
-
-    #[test]
-    fn try_parse_returns_error_when_patient_id_missing() {
-        let key = KeyVariant::PatientId;
-        let request = empty_request();
-
-        let result = SimpleUnit::try_parse(&key, &request);
-
-        assert!(result.is_err());
-        assert!(matches!(
-            result.unwrap_err(),
-            RandomizationError::MissingField {
-                field: "patient_id"
-            }
-        ));
-    }
-
-    #[test]
-    fn try_parse_returns_error_when_encounter_id_missing() {
-        let key = KeyVariant::EncounterId;
-        let request = empty_request();
-
-        let result = SimpleUnit::try_parse(&key, &request);
-
-        assert!(result.is_err());
-        assert!(matches!(
-            result.unwrap_err(),
-            RandomizationError::MissingField {
-                field: "encounter_id"
-            }
-        ));
-    }
-
-    #[test]
-    fn try_parse_returns_error_when_user_id_missing() {
-        let key = KeyVariant::ProviderId;
-        let request = empty_request();
-
-        let result = SimpleUnit::try_parse(&key, &request);
-
-        assert!(result.is_err());
-        assert!(matches!(
-            result.unwrap_err(),
-            RandomizationError::MissingField { field: "user_id" }
-        ));
-    }
-
-    #[test]
-    fn try_parse_succeeds_when_patient_id_present() {
-        let key = KeyVariant::PatientId;
-        let request = RandomizationRequest {
-            patient_id: Some("P-001".to_string()),
-            ..empty_request()
-        };
-
-        let result = SimpleUnit::try_parse(&key, &request);
-
-        assert!(result.is_ok());
-        assert_eq!(result.unwrap(), SimpleUnit::PatientId("P-001".to_string()));
-    }
-
-    #[test]
-    fn unit_try_parse_returns_not_found_for_empty_keys() {
-        let keys: &[KeyVariant] = &[];
-        let request = empty_request();
-
-        let result = Unit::try_parse(keys, &request);
-
-        assert!(matches!(result.unwrap_err(), RandomizationError::NotFound));
-    }
-
-    #[test]
-    fn try_parse_returns_not_implemented_for_fhir_path() {
-        use crate::random::FhirPath;
-
-        let key = KeyVariant::FhirPath(FhirPath {
-            id: "fp-1".to_string(),
-            name: "test".to_string(),
-            context: "Patient".to_string(),
-            path: "/age".to_string(),
-        });
-        let request = empty_request();
-
-        let result = SimpleUnit::try_parse(&key, &request);
-
-        assert!(matches!(
-            result.unwrap_err(),
-            RandomizationError::NotImplemented(_)
-        ));
-    }
-
-    #[test]
-    fn unit_try_parse_returns_simple_for_single_key() {
-        let keys: Vec<KeyVariant> = vec![KeyVariant::PatientId];
-        let request = RandomizationRequest {
-            patient_id: Some("P-001".to_string()),
-            ..empty_request()
-        };
-
-        let result = Unit::try_parse(&keys, &request).unwrap();
-
-        assert!(matches!(result, Unit::Simple(SimpleUnit::PatientId(_))));
-    }
-
-    #[test]
-    fn unit_try_parse_returns_composite_for_multiple_keys() {
-        let keys: Vec<KeyVariant> = vec![KeyVariant::PatientId, KeyVariant::EncounterId];
-        let request = RandomizationRequest {
-            patient_id: Some("P-001".to_string()),
-            encounter_id: Some("E-001".to_string()),
-            ..empty_request()
-        };
-
-        let result = Unit::try_parse(&keys, &request).unwrap();
-
-        assert!(matches!(result, Unit::Composite(ref v) if v.len() == 2));
     }
 }

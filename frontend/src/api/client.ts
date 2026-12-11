@@ -2,7 +2,7 @@ import type { Environment } from "#/lib/environment";
 
 export type { Environment };
 
-const API_BASE = import.meta.env.VITE_API_URL ?? "/api/v1";
+export const API_BASE = import.meta.env.VITE_API_URL ?? "/api/v1";
 
 export class ApiError extends Error {
 	status: number;
@@ -15,20 +15,19 @@ export class ApiError extends Error {
 	}
 }
 
-async function request<T>(path: string, options?: RequestInit): Promise<T> {
-	const url = `${API_BASE}${path}`;
+async function send(path: string, init?: RequestInit): Promise<Response> {
 	const devHeaders: Record<string, string> = {};
 	if (import.meta.env.DEV) {
 		devHeaders["X-Vouch-User"] =
 			import.meta.env.VITE_DEV_USER ?? "dev@localhost";
 	}
-	const response = await fetch(url, {
+	const response = await fetch(`${API_BASE}${path}`, {
+		...init,
 		headers: {
 			"Content-Type": "application/json",
 			...devHeaders,
-			...options?.headers,
+			...init?.headers,
 		},
-		...options,
 	});
 	if (!response.ok) {
 		throw new ApiError(
@@ -36,10 +35,22 @@ async function request<T>(path: string, options?: RequestInit): Promise<T> {
 			await response.json().catch(() => null),
 		);
 	}
+	return response;
+}
+
+export async function request<T>(
+	path: string,
+	options?: RequestInit,
+): Promise<T> {
+	const response = await send(path, options);
 	if (response.status === 204) {
 		return undefined as T;
 	}
 	return response.json();
+}
+
+export async function requestBlob(path: string): Promise<Blob> {
+	return (await send(path)).blob();
 }
 
 export type KeyVariant = "patientId" | "encounterId" | "providerId";
@@ -118,50 +129,6 @@ export interface ArmCount {
 export interface RandomizationCounts {
 	total: number;
 	arms: ArmCount[];
-}
-
-export interface BalanceArmSummary {
-	id: string;
-	count: number;
-}
-
-export interface ContinuousArmData {
-	arm_id: string;
-	mean: number;
-	sd: number;
-	missing: number;
-}
-
-export interface CategoricalArmData {
-	arm_id: string;
-	count: number | string;
-	pct: number | string;
-}
-
-export interface CategoryData {
-	value: string;
-	arms: CategoricalArmData[];
-}
-
-export type BalanceVariable =
-	| {
-			type: "continuous";
-			name: string;
-			arms: ContinuousArmData[];
-			smd: number;
-	  }
-	| {
-			type: "categorical";
-			name: string;
-			categories: CategoryData[];
-			smd: number;
-	  };
-
-export interface BalanceResponse {
-	study_id: string;
-	total_patients: number;
-	arms: BalanceArmSummary[];
-	variables: BalanceVariable[];
 }
 
 export interface SystemStatus {
@@ -276,18 +243,6 @@ export const api = {
 			const qs = search.toString();
 			return request<RandomizationCounts>(
 				`/studies/${studyId}/randomizations/counts${qs ? `?${qs}` : ""}`,
-			);
-		},
-	},
-	balance: {
-		// The backend balance endpoint currently ignores the environment param;
-		// we thread it through defensively so it works once the backend adds it.
-		get: (studyId: string, environment?: Environment) => {
-			const search = new URLSearchParams();
-			if (environment) search.set("environment", environment);
-			const qs = search.toString();
-			return request<BalanceResponse>(
-				`/studies/${studyId}/balance${qs ? `?${qs}` : ""}`,
 			);
 		},
 	},

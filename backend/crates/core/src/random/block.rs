@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 /// A permuted block of randomized arm assignments.
 ///
-/// Generate a shuffled sequence of arm indices according to the configured
+/// Holds a shuffled sequence of arm indices according to the configured
 /// ratios and block size. Assignments are dispensed one at a time via
 /// [`get_next`](Self::get_next) until the block is exhausted.
 #[derive(Debug, Serialize, Deserialize)]
@@ -26,11 +26,11 @@ pub struct RandomPermutedBlock {
 }
 
 impl RandomPermutedBlock {
-    /// Create a new permuted block for the given study arms.
+    /// Creates a new permuted block for the given study arms.
     ///
     /// # Errors
     ///
-    /// Return [`RandomizationError::InvalidBlockSize`] if `block_size` is
+    /// Returns [`RandomizationError::InvalidBlockSize`] if `block_size` is
     /// provided and is not a positive multiple of the sum of arm ratios.
     pub fn new(
         study_id: &Uuid,
@@ -42,11 +42,11 @@ impl RandomPermutedBlock {
         Self::try_generate(study_id, arms, block_size, strata, rng)
     }
 
-    /// Return the next arm index from this block and advance the cursor.
+    /// Returns the next arm index from this block and advances the cursor.
     ///
     /// # Errors
     ///
-    /// Return [`RandomizationError::BlockExhausted`] if all assignments
+    /// Returns [`RandomizationError::BlockExhausted`] if all assignments
     /// in this block have already been consumed.
     pub fn get_next(&mut self) -> RandomizationResult<u32> {
         if self.index >= self.values.len() {
@@ -84,7 +84,12 @@ impl RandomPermutedBlock {
 
         for (i, arm) in arms.iter().enumerate() {
             let n_arm_assignments = arm_assignment_count(block_size, block_size_minima, arm.ratio);
-            let arm_assignments = vec![i as u32; n_arm_assignments as usize];
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "an arm index fits u32 because arm ratios sum to a u32 block size"
+            )]
+            let arm_index = i as u32;
+            let arm_assignments = vec![arm_index; n_arm_assignments as usize];
             values.extend(arm_assignments);
         }
 
@@ -102,12 +107,16 @@ impl RandomPermutedBlock {
 
 /// Sum of all arm ratios — the minimum valid block size.
 fn block_size_minima(arms: &[Arm]) -> u32 {
-    arms.iter().map(|arm| arm.ratio).sum::<u32>()
+    arms.iter().map(|arm| arm.ratio).sum()
 }
 
-/// Calculate how many slots in a block belong to a single arm.
+/// Calculates how many slots in a block belong to a single arm.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "arm_ratio <= ratio_sum, so the count is at most block_size"
+)]
 pub(super) fn arm_assignment_count(block_size: u32, ratio_sum: u32, arm_ratio: u32) -> u32 {
-    ((block_size as u64 * arm_ratio as u64) / ratio_sum as u64) as u32
+    (u64::from(block_size) * u64::from(arm_ratio) / u64::from(ratio_sum)) as u32
 }
 
 #[cfg(test)]
@@ -138,7 +147,7 @@ mod tests {
         ];
 
         let block = RandomPermutedBlock::try_generate(
-            &Default::default(),
+            &Uuid::nil(),
             &arms,
             Some(6),
             None,
@@ -167,7 +176,7 @@ mod tests {
         ];
 
         let block = RandomPermutedBlock::try_generate(
-            &Default::default(),
+            &Uuid::nil(),
             &arms,
             Some(8),
             None,
@@ -197,14 +206,9 @@ mod tests {
             },
         ];
 
-        let block = RandomPermutedBlock::try_generate(
-            &Default::default(),
-            &arms,
-            None,
-            None,
-            &mut seeded_rng(),
-        )
-        .expect("should generate block with dynamic size");
+        let block =
+            RandomPermutedBlock::try_generate(&Uuid::nil(), &arms, None, None, &mut seeded_rng())
+                .expect("should generate block with dynamic size");
 
         let ratio_sum: usize = arms.iter().map(|a| a.ratio as usize).sum();
         assert_eq!(
@@ -265,7 +269,7 @@ mod tests {
         ];
 
         let result = RandomPermutedBlock::try_generate(
-            &Default::default(),
+            &Uuid::nil(),
             &arms,
             Some(5),
             None,
@@ -297,7 +301,7 @@ mod tests {
         ];
 
         let block_a = RandomPermutedBlock::try_generate(
-            &Default::default(),
+            &Uuid::nil(),
             &arms,
             Some(6),
             None,
@@ -306,7 +310,7 @@ mod tests {
         .unwrap();
 
         let block_b = RandomPermutedBlock::try_generate(
-            &Default::default(),
+            &Uuid::nil(),
             &arms,
             Some(6),
             None,
@@ -338,9 +342,8 @@ mod tests {
         ];
 
         let mut rng = seeded_rng();
-        let block =
-            RandomPermutedBlock::try_generate(&Default::default(), &arms, Some(6), None, &mut rng)
-                .unwrap();
+        let block = RandomPermutedBlock::try_generate(&Uuid::nil(), &arms, Some(6), None, &mut rng)
+            .unwrap();
 
         // With equal 1:1 ratios and size 6: 3 zeros, 3 ones
         assert_eq!(block.values.iter().filter(|&&x| x == 0).count(), 3);
@@ -349,7 +352,7 @@ mod tests {
         // The sequence should not be sorted (shuffled)
         let sorted = {
             let mut v = block.values.clone();
-            v.sort();
+            v.sort_unstable();
             v
         };
         assert_ne!(block.values, sorted, "block should be shuffled, not sorted");
@@ -372,14 +375,9 @@ mod tests {
             },
         ];
 
-        let block = RandomPermutedBlock::try_generate(
-            &Default::default(),
-            &arms,
-            None,
-            None,
-            &mut seeded_rng(),
-        )
-        .unwrap();
+        let block =
+            RandomPermutedBlock::try_generate(&Uuid::nil(), &arms, None, None, &mut seeded_rng())
+                .unwrap();
 
         // ratio_sum = 3, multiplier from rng in 2..=4
         assert_eq!(

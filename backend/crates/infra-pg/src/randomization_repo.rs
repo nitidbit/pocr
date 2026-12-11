@@ -1,18 +1,24 @@
+use crate::error::PgError;
 use async_trait::async_trait;
 use sqlx::PgPool;
+use sqlx::types::Json;
+use std::collections::BTreeMap;
 use tracing::instrument;
 use uuid::Uuid;
 
 use pocr_core::environment::Environment;
 use pocr_core::ports::{ArmTally, RandomizationRepository, RepositoryError};
-use pocr_core::random::Randomization;
+use pocr_core::random::{Randomization, SimpleUnit, Unit};
 
 /// PostgreSQL-backed randomization record repository.
+#[derive(Debug)]
 pub struct PgRandomizationRepository {
     pool: PgPool,
 }
 
 impl PgRandomizationRepository {
+    /// Creates a repository that runs against `pool`.
+    #[must_use]
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
     }
@@ -24,7 +30,9 @@ impl PgRandomizationRepository {
 /// string, not the full [`Strata`](pocr_core::random::Strata) object, and is
 /// never rehydrated on read.
 const RANDOMIZATION_COLUMNS: &str =
-    "id, study_id, environment, unit_hash, arm, issued_at, epic_patient_id, epic_csn, epic_user_id";
+    "id, study_id, environment, unit_hash, arm, issued_at,
+     COALESCE((SELECT jsonb_object_agg(c.context_key, c.context_value)
+               FROM randomization_context c WHERE c.randomization_id = randomizations.id), '{}') AS context";
 
 #[derive(sqlx::FromRow)]
 struct RandomizationRow {
@@ -34,9 +42,7 @@ struct RandomizationRow {
     unit_hash: String,
     arm: serde_json::Value,
     issued_at: chrono::DateTime<chrono::Utc>,
-    epic_patient_id: Option<String>,
-    epic_csn: Option<String>,
-    epic_user_id: Option<String>,
+    context: Json<BTreeMap<String, serde_json::Value>>,
 }
 
 #[async_trait]
@@ -45,12 +51,13 @@ impl RandomizationRepository for PgRandomizationRepository {
     async fn save(&self, randomization: &Randomization) -> Result<Randomization, RepositoryError> {
         let unit_hash = String::from(&randomization.unit);
         let strata_key = randomization.strata.as_ref().map(String::from);
-        let arm_json = serde_json::to_value(&randomization.arm)
-            .map_err(|e| RepositoryError::Internal(e.to_string()))?;
+        let arm_json =
+            serde_json::to_value(&randomization.arm).map_err(RepositoryError::storage)?;
 
+        let mut tx = self.pool.begin().await.map_err(PgError::from)?;
         sqlx::query(
-            r#"INSERT INTO randomizations (id, study_id, environment, unit_hash, strata_key, arm, issued_at, epic_patient_id, epic_csn, epic_user_id)
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)"#,
+            r"INSERT INTO randomizations (id, study_id, environment, unit_hash, strata_key, arm, issued_at)
+               VALUES ($1, $2, $3, $4, $5, $6, $7)",
         )
         .bind(randomization.id)
         .bind(randomization.study_id)
@@ -59,13 +66,14 @@ impl RandomizationRepository for PgRandomizationRepository {
         .bind(&strata_key)
         .bind(&arm_json)
         .bind(randomization.issued_at)
-        .bind(&randomization.epic_patient_id)
-        .bind(&randomization.epic_csn)
-        .bind(&randomization.epic_user_id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
-        .map_err(|e| RepositoryError::Internal(e.to_string()))?;
-
+        .map_err(PgError::from)?;
+        sqlx::query("INSERT INTO randomization_context (randomization_id, context_key, context_value) SELECT $1, key, value FROM jsonb_each($2)")
+            .bind(randomization.id)
+            .bind(Json(&randomization.context))
+            .execute(&mut *tx).await.map_err(PgError::from)?;
+        tx.commit().await.map_err(PgError::from)?;
         Ok(randomization.clone())
     }
 
@@ -89,7 +97,7 @@ impl RandomizationRepository for PgRandomizationRepository {
             .bind(i64::from(offset))
             .fetch_all(&self.pool)
             .await
-            .map_err(|e| RepositoryError::Internal(e.to_string()))?;
+            .map_err(RepositoryError::storage)?;
 
         rows.into_iter().map(row_to_randomization).collect()
     }
@@ -113,13 +121,13 @@ impl RandomizationRepository for PgRandomizationRepository {
         .bind(environment.as_str())
         .fetch_all(&self.pool)
         .await
-        .map_err(|e| RepositoryError::Internal(e.to_string()))?;
+        .map_err(RepositoryError::storage)?;
 
         Ok(rows
             .into_iter()
             .map(|(arm_id, count)| ArmTally {
                 arm_id,
-                count: count.max(0) as u64,
+                count: u64::try_from(count).unwrap_or_default(),
             })
             .collect())
     }
@@ -141,7 +149,7 @@ impl RandomizationRepository for PgRandomizationRepository {
             .bind(unit_key)
             .fetch_optional(&self.pool)
             .await
-            .map_err(|e| RepositoryError::Internal(e.to_string()))?;
+            .map_err(RepositoryError::storage)?;
 
         row.map(row_to_randomization).transpose()
     }
@@ -154,7 +162,7 @@ impl RandomizationRepository for PgRandomizationRepository {
                 .bind(Environment::NonProduction.as_str())
                 .execute(&self.pool)
                 .await
-                .map_err(|e| RepositoryError::Internal(e.to_string()))?;
+                .map_err(RepositoryError::storage)?;
 
         Ok(result.rows_affected())
     }
@@ -162,18 +170,19 @@ impl RandomizationRepository for PgRandomizationRepository {
 
 fn row_to_randomization(row: RandomizationRow) -> Result<Randomization, RepositoryError> {
     let arm = serde_json::from_value(row.arm)
-        .map_err(|e| RepositoryError::Internal(format!("invalid arm JSON: {e}")))?;
+        .map_err(|e| RepositoryError::corrupt("randomization arm", e))?;
 
-    let environment = Environment::parse(&row.environment).ok_or_else(|| {
-        RepositoryError::Internal(format!("invalid environment value: {}", row.environment))
-    })?;
+    let environment =
+        Environment::parse(&row.environment).ok_or_else(|| RepositoryError::UnknownValue {
+            field: "environment",
+            value: row.environment.clone(),
+        })?;
 
     // Lossy reconstruction: the persisted row keeps only the delimiter-joined
     // unit_key and strata_key, not the full Unit/Strata objects. The original
     // shape is unrecoverable, so unit_key is surfaced as a PatientId-wrapped
     // string and strata is dropped. Callers needing the true unit must not
     // rely on this read.
-    use pocr_core::random::{SimpleUnit, Unit};
     let unit = Unit::Simple(SimpleUnit::PatientId(row.unit_hash.clone()));
     let strata = None;
 
@@ -185,8 +194,6 @@ fn row_to_randomization(row: RandomizationRow) -> Result<Randomization, Reposito
         unit,
         arm,
         issued_at: row.issued_at,
-        epic_patient_id: row.epic_patient_id,
-        epic_csn: row.epic_csn,
-        epic_user_id: row.epic_user_id,
+        context: row.context.0,
     })
 }

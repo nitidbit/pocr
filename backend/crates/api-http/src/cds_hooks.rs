@@ -11,25 +11,28 @@
 //!   arm. Any standards-compliant CDS client (e.g. the public CDS Hooks
 //!   sandbox) can call it.
 
-use std::sync::Arc;
-
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use serde_json::json;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use pocr_core::cds_hooks::{
     Card, CdsHookRequest, CdsHookResponse, CdsServiceDescriptor, CdsServiceDiscovery, Indicator,
     Source,
 };
-use pocr_core::random::Randomization;
+use pocr_core::environment::Environment;
+use pocr_core::error::RandomizationError;
+use pocr_core::random::{Randomization, RandomizationRequest};
 use pocr_core::study::Study;
 
 use crate::AppState;
 use crate::error::ApiError;
+
+/// A `200` CDS Hooks response carrying cards.
+type CardResponse = (StatusCode, Json<CdsHookResponse>);
 
 /// Prefetch template shared by every advertised service. Keys are
 /// lowercase; the EHR echoes them back as the `prefetch` object's keys.
@@ -46,7 +49,7 @@ fn prefetch_template() -> serde_json::Value {
 /// Advertises the Epic locator service and, when
 /// [`CdsSettings::list_studies_in_discovery`](crate::CdsSettings) is on, one
 /// service per open (not closed) study, whose `id` is the study UUID.
-pub async fn discover_services(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+pub async fn discover_services(State(state): State<AppState>) -> impl IntoResponse {
     let mut services = vec![CdsServiceDescriptor {
         hook: "patient-view".to_string(),
         title: "Randomization Service".to_string(),
@@ -79,214 +82,109 @@ pub async fn discover_services(State(state): State<Arc<AppState>>) -> impl IntoR
     Json(CdsServiceDiscovery { services })
 }
 
-/// Resolve the deployment environment from the request's `fhirServer`, or
-/// build the informational card to return when it is not recognized.
+/// Resolves the deployment environment from the request's `fhirServer`, or
+/// builds the informational response to return when it is not recognized.
+///
+/// Fails closed: an unknown or missing instance is refused before any state is
+/// touched, so a test instance can never randomize into production data.
 fn resolve_environment(
     state: &AppState,
     request: &CdsHookRequest,
-) -> Result<pocr_core::environment::Environment, (StatusCode, Json<CdsHookResponse>)> {
+) -> Result<Environment, CardResponse> {
     state
         .environment_map
         .resolve(request.fhir_server.as_deref())
         .map_err(|e| {
             warn!(error = %e, "rejecting randomization from unrecognized fhirServer");
-            (
-                StatusCode::OK,
-                Json(CdsHookResponse {
-                    cards: vec![info_card(
-                        "Unrecognized environment",
-                        "This EHR instance is not configured for randomization.",
-                    )],
-                }),
+            info_response(
+                "Unrecognized environment",
+                "This EHR instance is not configured for randomization.",
             )
         })
 }
 
-/// Build the randomization request the core service expects from a CDS
+/// Builds the randomization request the core service expects from a CDS
 /// Hooks invocation.
-fn randomization_request(
-    request: &CdsHookRequest,
-    locator: Option<u64>,
-) -> pocr_core::random::RandomizationRequest {
-    pocr_core::random::RandomizationRequest {
+fn randomization_request(request: &CdsHookRequest, locator: Option<u64>) -> RandomizationRequest {
+    RandomizationRequest {
         locator,
         patient_id: request.context.patient_id.clone(),
         encounter_id: request.context.encounter_id.clone(),
         user_id: request.context.user_id.clone(),
+        fhir_server: request.fhir_server.clone(),
         context: request.prefetch.clone(),
     }
 }
 
-/// `POST /cds-services/randomization` — Execute randomization via CDS Hooks.
+/// `POST /cds-services/randomization` — Executes randomization via CDS Hooks.
 pub async fn randomize(
-    State(state): State<Arc<AppState>>,
+    State(state): State<AppState>,
     Json(request): Json<CdsHookRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
-    // Resolve the deployment environment from the fhirServer URL. Fails closed:
-    // an unknown or missing instance is refused before any state is touched, so
-    // a test instance can never randomize into production data.
     let environment = match resolve_environment(&state, &request) {
-        Ok(env) => env,
+        Ok(environment) => environment,
         Err(response) => return Ok(response),
     };
 
-    // Extract locator from Epic extension
-    let locator = extract_locator(&request);
-
-    let Some(locator) = locator else {
+    let Some(locator) = extract_locator(&request) else {
         warn!("CDS Hooks request missing locator");
-        return Ok((
-            StatusCode::OK,
-            Json(CdsHookResponse {
-                cards: vec![info_card(
-                    "No locator found",
-                    "Request did not contain a valid study locator.",
-                )],
-            }),
+        return Ok(info_response(
+            "No locator found",
+            "Request did not contain a valid study locator.",
         ));
     };
 
-    // Look up study by locator (cache-first, fallback to PG)
-    let study = match state.study_cache.get_study_id_for_locator(locator).await {
-        Ok(Some(study_id)) => {
-            // Cache hit on locator → try to get full study from cache
-            match state.study_cache.get_cached_study(&study_id).await {
-                Ok(Some(study)) => Some(study),
-                _ => {
-                    // Cache miss on study body — fallback to PG
-                    let study = state.study_repo.find_by_id(&study_id).await?;
-                    if let Some(ref s) = study {
-                        let _ = state.study_cache.cache_study(s).await;
-                    }
-                    study
-                }
-            }
-        }
-        _ => {
-            // Cache miss on locator — fallback to PG
-            let study = state.study_repo.find_by_locator(locator).await?;
-            if let Some(ref s) = study {
-                let _ = state
-                    .study_cache
-                    .cache_locator_mapping(locator, &s.id)
-                    .await;
-                let _ = state.study_cache.cache_study(s).await;
-            }
-            study
-        }
-    };
-
-    let Some(study) = study else {
+    let Some(study) = find_study(&state, locator).await? else {
         warn!(locator, "No study found for locator");
         return Err(ApiError::PreconditionFailed(
             "No study configured for this locator".to_string(),
         ));
     };
 
-    // Build randomization request from CDS context
-    let randomization_request = randomization_request(&request, Some(locator));
-
-    // Execute randomization via the service
     let result = state
         .randomization_service
-        .randomize(&study, environment, &randomization_request)
+        .randomize(
+            &study,
+            environment,
+            &randomization_request(&request, Some(locator)),
+        )
         .await;
 
     match result {
         // Lifecycle gate rejections are expected, not errors: surface them as
         // an informational card rather than a 500.
-        Err(
-            e @ (pocr_core::error::RandomizationError::StudyNotActive
-            | pocr_core::error::RandomizationError::StudyClosed),
-        ) => {
+        Err(e @ (RandomizationError::StudyNotActive | RandomizationError::StudyClosed)) => {
             info!(study_id = %study.id, %environment, reason = %e, "randomization gated");
-            Ok((
-                StatusCode::OK,
-                Json(CdsHookResponse {
-                    cards: vec![info_card("Randomization unavailable", &e.to_string())],
-                }),
-            ))
+            Ok(info_response("Randomization unavailable", &e.to_string()))
         }
-        Ok(randomization) => {
-            // Locator gate: the patient is only "randomized" for this request
-            // when the assigned arm maps to the locator that triggered it.
-            // An arm with no locator, or one bound to a different locator,
-            // yields no card — the clinician sees nothing, matching the POC.
-            let Some(arm_locator) = randomization.arm.locator else {
-                info!(
-                    study_id = %study.id,
-                    arm_id = %randomization.arm.id,
-                    "Assigned arm has no locator — no card"
-                );
-                return Err(ApiError::PreconditionFailed(
-                    "Assigned arm has no locator".to_string(),
-                ));
-            };
-
-            if arm_locator != locator {
-                info!(
-                    study_id = %study.id,
-                    arm_id = %randomization.arm.id,
-                    arm_locator,
-                    request_locator = locator,
-                    "Assigned arm is for a different locator — no card"
-                );
-                return Err(ApiError::PreconditionFailed(
-                    "Assigned arm is for a different locator".to_string(),
-                ));
-            }
-
-            info!(
-                study_id = %study.id,
-                arm_id = %randomization.arm.id,
-                "Randomization issued"
-            );
-
-            let card = assignment_card(&study, &randomization);
-            Ok((StatusCode::OK, Json(CdsHookResponse { cards: vec![card] })))
-        }
+        Ok(randomization) => assignment_response(&study, &randomization, locator),
         Err(e) => {
-            warn!(error = %e, study_id = %study.id, "Randomization failed");
-            Err(ApiError::Internal(e.to_string()))
+            // The cause is logged with its chain when the 500 is rendered.
+            error!(study_id = %study.id, "randomization failed");
+            Err(ApiError::internal(e))
         }
     }
 }
 
-/// `POST /cds-services/{study_id}` — Randomize into a specific study.
+/// `POST /cds-services/{study_id}` — Randomizes into a specific study.
 ///
 /// EHR-agnostic: no vendor extension is read and there is no locator gate,
 /// so the returned card always names the assigned arm.
 pub async fn randomize_study(
-    State(state): State<Arc<AppState>>,
+    State(state): State<AppState>,
     Path(study_id): Path<Uuid>,
     Json(request): Json<CdsHookRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     let environment = match resolve_environment(&state, &request) {
-        Ok(env) => env,
+        Ok(environment) => environment,
         Err(response) => return Ok(response),
     };
 
-    let study = match state.study_cache.get_cached_study(&study_id).await {
-        Ok(Some(study)) => Some(study),
-        _ => {
-            let study = state.study_repo.find_by_id(&study_id).await?;
-            if let Some(ref s) = study {
-                let _ = state.study_cache.cache_study(s).await;
-            }
-            study
-        }
-    };
-
-    let Some(study) = study else {
+    let Some(study) = find_study_by_id(&state, &study_id).await? else {
         warn!(%study_id, "CDS Hooks request for unknown study");
-        return Ok((
-            StatusCode::OK,
-            Json(CdsHookResponse {
-                cards: vec![info_card(
-                    "Unknown study",
-                    "No study is configured for this service.",
-                )],
-            }),
+        return Ok(info_response(
+            "Unknown study",
+            "No study is configured for this service.",
         ));
     };
 
@@ -296,17 +194,9 @@ pub async fn randomize_study(
         .await;
 
     match result {
-        Err(
-            e @ (pocr_core::error::RandomizationError::StudyNotActive
-            | pocr_core::error::RandomizationError::StudyClosed),
-        ) => {
+        Err(e @ (RandomizationError::StudyNotActive | RandomizationError::StudyClosed)) => {
             info!(study_id = %study.id, %environment, reason = %e, "randomization gated");
-            Ok((
-                StatusCode::OK,
-                Json(CdsHookResponse {
-                    cards: vec![info_card("Randomization unavailable", &e.to_string())],
-                }),
-            ))
+            Ok(info_response("Randomization unavailable", &e.to_string()))
         }
         Ok(randomization) => {
             info!(
@@ -314,17 +204,105 @@ pub async fn randomize_study(
                 arm_id = %randomization.arm.id,
                 "Randomization issued"
             );
-            let card = assignment_card(&study, &randomization);
-            Ok((StatusCode::OK, Json(CdsHookResponse { cards: vec![card] })))
+            Ok(card_response(assignment_card(&study, &randomization)))
         }
         Err(e) => {
-            warn!(error = %e, study_id = %study.id, "Randomization failed");
-            Err(ApiError::Internal(e.to_string()))
+            // The cause is logged with its chain when the 500 is rendered.
+            error!(study_id = %study.id, "randomization failed");
+            Err(ApiError::internal(e))
         }
     }
 }
 
-/// The card announcing a randomization assignment.
+/// Finds a study by ID, preferring the cache over the repository.
+///
+/// Cache failures and misses fall back to the repository and repopulate the
+/// cache best-effort.
+async fn find_study_by_id(state: &AppState, study_id: &Uuid) -> Result<Option<Study>, ApiError> {
+    if let Ok(Some(study)) = state.study_cache.get_cached_study(study_id).await {
+        return Ok(Some(study));
+    }
+    let study = state.study_repo.find_by_id(study_id).await?;
+    if let Some(study) = &study {
+        let _ = state.study_cache.cache_study(study).await;
+    }
+    Ok(study)
+}
+
+/// Finds the study bound to `locator`, preferring the cache over the repository.
+///
+/// Cache failures and misses fall back to the repository and repopulate the
+/// cache best-effort.
+async fn find_study(state: &AppState, locator: u64) -> Result<Option<Study>, ApiError> {
+    if let Ok(Some(study_id)) = state.study_cache.get_study_id_for_locator(locator).await {
+        return find_study_by_id(state, &study_id).await;
+    }
+
+    let study = state.study_repo.find_by_locator(locator).await?;
+    if let Some(study) = &study {
+        let _ = state
+            .study_cache
+            .cache_locator_mapping(locator, &study.id)
+            .await;
+        let _ = state.study_cache.cache_study(study).await;
+    }
+    Ok(study)
+}
+
+/// Builds the card announcing `randomization`, gated on the request locator.
+///
+/// The patient is only "randomized" for this request when the assigned arm maps
+/// to the locator that triggered it. An arm with no locator, or one bound to a
+/// different locator, yields no card: the clinician sees nothing.
+fn assignment_response(
+    study: &Study,
+    randomization: &Randomization,
+    locator: u64,
+) -> Result<CardResponse, ApiError> {
+    let Some(arm_locator) = randomization.arm.locator else {
+        info!(
+            study_id = %study.id,
+            arm_id = %randomization.arm.id,
+            "Assigned arm has no locator — no card"
+        );
+        return Err(ApiError::PreconditionFailed(
+            "Assigned arm has no locator".to_string(),
+        ));
+    };
+
+    if arm_locator != locator {
+        info!(
+            study_id = %study.id,
+            arm_id = %randomization.arm.id,
+            arm_locator,
+            request_locator = locator,
+            "Assigned arm is for a different locator — no card"
+        );
+        return Err(ApiError::PreconditionFailed(
+            "Assigned arm is for a different locator".to_string(),
+        ));
+    }
+
+    info!(
+        study_id = %study.id,
+        arm_id = %randomization.arm.id,
+        "Randomization issued"
+    );
+
+    Ok(card_response(assignment_card(study, randomization)))
+}
+
+/// Wraps one card in a `200` CDS Hooks response.
+fn card_response(card: Card) -> CardResponse {
+    (StatusCode::OK, Json(CdsHookResponse { cards: vec![card] }))
+}
+
+/// Wraps an informational card in a `200` CDS Hooks response.
+fn info_response(summary: &str, detail: &str) -> CardResponse {
+    card_response(info_card(summary, detail))
+}
+
+/// Builds the card announcing a randomization assignment.
 fn assignment_card(study: &Study, randomization: &Randomization) -> Card {
     Card {
         uuid: Some(randomization.id.to_string()),
@@ -345,7 +323,7 @@ fn assignment_card(study: &Study, randomization: &Randomization) -> Card {
     }
 }
 
-/// Extract the Epic locator ID from the CDS Hooks request extension.
+/// Extracts the Epic locator ID from the CDS Hooks request extension.
 fn extract_locator(request: &CdsHookRequest) -> Option<u64> {
     // Epic sends locator in extension as criteria-id
     request
@@ -364,6 +342,7 @@ fn extract_locator(request: &CdsHookRequest) -> Option<u64> {
         })
 }
 
+/// Builds an informational card with no assignment.
 fn info_card(summary: &str, detail: &str) -> Card {
     Card {
         uuid: None,

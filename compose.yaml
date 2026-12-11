@@ -55,7 +55,7 @@ services:
     expose:
       - "8080"
     healthcheck:
-      test: ["CMD-SHELL", "wget --spider -q http://127.0.0.1:8080/ || exit 1"]
+      test: [ "CMD-SHELL", "wget --spider -q http://127.0.0.1:8080/ || exit 1" ]
       interval: 10s
       timeout: 5s
       retries: 3
@@ -89,8 +89,15 @@ services:
       # See docs/security-concerns.md S3/S4.
       CDS_CORS_ORIGINS: ${CDS_CORS_ORIGINS:-}
       CDS_DISCOVERY_LIST_STUDIES: ${CDS_DISCOVERY_LIST_STUDIES:-false}
+      DATASETS_DIR: /etc/datasets
     volumes:
       - ./certs:/etc/certs:ro
+      - type: bind
+        source: ./datasets
+        target: /etc/datasets
+        read_only: true
+        bind:
+          create_host_path: false
     secrets:
       - database_url
       - redis_url
@@ -110,34 +117,41 @@ services:
       retries: 3
       start_period: 10s
 
-  # One-shot tools (pocr-migrate / pocr-sync). Never started by `up` or pulled
-  # by `pull` — guarded behind the "tools" profile. Uses the engine image, which
-  # ships all three binaries. Attached to BOTH networks: `backend` for POCR
-  # postgres/redis (internal), `frontend` + host-gateway for egress to the
-  # legacy Redis running on the host.
-  migrate:
+  # One-shot dataset sync. Never started by `up` or pulled by `pull` — guarded
+  # behind the "sync" profile. Uses the engine image, which ships both binaries,
+  # so it always matches the engine's migrations and catalog contract.
+  #
+  # Refreshes every study dataset attachment once, then exits:
+  #   docker compose run --rm sync
+  #   docker compose run --rm -e DATASET_ENVIRONMENT=nonproduction sync
+  # Schedule it from cron or a systemd timer. See docs/DEPLOYMENT.md section 4.
+  sync:
     image: andrewdrobinson/ucsf:pocr-engine
-    profiles: ["tools"]
-    entrypoint: ["pocr-migrate"]
+    profiles: [ "sync" ]
+    entrypoint: [ "pocr-sync" ]
     restart: "no"
     depends_on:
-      redis:
-        condition: service_healthy
       postgres:
         condition: service_healthy
+    env_file: ./secrets/caboodle.env
     environment:
       RUST_LOG: info
-    # DATABASE_URL, POCR_REDIS_URL, LEGACY_REDIS_URL (and CABOODLE_* for sync) are
-    # supplied at runtime via `docker compose run -e ...` — pocr-migrate/pocr-sync
-    # read these directly (not the *_FILE secrets the engine uses).
-    #
-    # Joined to satellite_backend (the legacy stack's network) so it can reach the
-    # legacy Redis, which publishes no host port. NOTE: both networks expose a
-    # service aliased `redis`; address every endpoint by container name
-    # (pocr-redis-1 / pocr-postgres-1 / satellite-redis-1), never the bare alias.
+      DATABASE_URL_FILE: /run/secrets/database_url
+      DATASETS_DIR: /etc/datasets
+      DATASET_ENVIRONMENT: production
+    secrets:
+      - database_url
+    volumes:
+      - type: bind
+        source: ./datasets
+        target: /etc/datasets
+        read_only: true
+        bind:
+          create_host_path: false
+    # `backend` for postgres (internal); `caboodle` for egress to SQL Server.
     networks:
       - backend
-      - satellite_backend
+      - caboodle
 
   postgres:
     image: postgres:18-alpine
@@ -153,7 +167,7 @@ services:
     volumes:
       - pg_data:/var/lib/postgresql
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U pocr"]
+      test: [ "CMD-SHELL", "pg_isready -U pocr" ]
       interval: 5s
       timeout: 5s
       retries: 5
@@ -170,7 +184,7 @@ services:
     volumes:
       - redis_data:/data
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: [ "CMD", "redis-cli", "ping" ]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -179,11 +193,9 @@ networks:
   frontend:
   backend:
     internal: true
-  # Legacy satellite stack's network, used only by the profiled `migrate` service
-  # to reach the legacy Redis during migration. Declared external so compose joins
-  # the existing network rather than creating one.
-  satellite_backend:
-    external: true
+  # Outbound-only bridge for the profiled `sync` service to reach Caboodle; no
+  # other service joins it.
+  caboodle:
 
 volumes:
   pg_data:

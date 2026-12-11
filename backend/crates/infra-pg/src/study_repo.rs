@@ -7,11 +7,14 @@ use pocr_core::ports::{RepositoryError, StudyRepository};
 use pocr_core::study::Study;
 
 /// PostgreSQL-backed study repository.
+#[derive(Debug)]
 pub struct PgStudyRepository {
     pool: PgPool,
 }
 
 impl PgStudyRepository {
+    /// Creates a repository that runs against `pool`.
+    #[must_use]
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
     }
@@ -34,9 +37,9 @@ impl TryFrom<StudyRow> for Study {
 
     fn try_from(row: StudyRow) -> Result<Self, Self::Error> {
         let status = serde_json::from_value(serde_json::Value::String(row.status))
-            .map_err(|e| RepositoryError::Internal(format!("invalid status: {e}")))?;
+            .map_err(|e| RepositoryError::corrupt("study status", e))?;
         let randomization_config = serde_json::from_value(row.randomization_config)
-            .map_err(|e| RepositoryError::Internal(format!("invalid config: {e}")))?;
+            .map_err(|e| RepositoryError::corrupt("study configuration", e))?;
 
         Ok(Study {
             id: row.id,
@@ -54,16 +57,16 @@ impl TryFrom<StudyRow> for Study {
 impl StudyRepository for PgStudyRepository {
     #[instrument(skip(self, study), fields(study_id = %study.id))]
     async fn save(&self, study: &Study) -> Result<Study, RepositoryError> {
-        let config_json = serde_json::to_value(&study.randomization_config)
-            .map_err(|e| RepositoryError::Internal(e.to_string()))?;
+        let config_json =
+            serde_json::to_value(&study.randomization_config).map_err(RepositoryError::storage)?;
         let status_str = serde_json::to_value(study.status)
-            .map_err(|e| RepositoryError::Internal(e.to_string()))?
+            .map_err(RepositoryError::storage)?
             .as_str()
             .expect("StudyStatus serializes as a string")
             .to_string();
 
         let row = sqlx::query_as::<_, StudyRow>(
-            r#"INSERT INTO studies (id, name, description, status, randomization_config, created_at, updated_at)
+            r"INSERT INTO studies (id, name, description, status, randomization_config, created_at, updated_at)
                VALUES ($1, $2, $3, $4, $5, $6, $7)
                ON CONFLICT (id) DO UPDATE SET
                  name = EXCLUDED.name,
@@ -71,7 +74,7 @@ impl StudyRepository for PgStudyRepository {
                  status = EXCLUDED.status,
                  randomization_config = EXCLUDED.randomization_config,
                  updated_at = NOW()
-               RETURNING *"#,
+               RETURNING *",
         )
         .bind(study.id)
         .bind(&study.name)
@@ -82,7 +85,7 @@ impl StudyRepository for PgStudyRepository {
         .bind(study.updated_at)
         .fetch_one(&self.pool)
         .await
-        .map_err(|e| RepositoryError::Internal(e.to_string()))?;
+        .map_err(RepositoryError::storage)?;
 
         row.try_into()
     }
@@ -93,24 +96,26 @@ impl StudyRepository for PgStudyRepository {
             .bind(id)
             .fetch_optional(&self.pool)
             .await
-            .map_err(|e| RepositoryError::Internal(e.to_string()))?;
+            .map_err(RepositoryError::storage)?;
 
         row.map(Study::try_from).transpose()
     }
 
     #[instrument(skip(self))]
     async fn find_by_locator(&self, locator: u64) -> Result<Option<Study>, RepositoryError> {
-        let locator = i64::try_from(locator)
-            .map_err(|_| RepositoryError::Internal(format!("locator {locator} exceeds i64")))?;
+        let locator = i64::try_from(locator).map_err(|source| RepositoryError::OutOfRange {
+            field: "locator",
+            source,
+        })?;
         let row = sqlx::query_as::<_, StudyRow>(
-            r#"SELECT s.* FROM studies s
+            r"SELECT s.* FROM studies s
                JOIN locator_mappings lm ON lm.study_id = s.id
-               WHERE lm.locator = $1"#,
+               WHERE lm.locator = $1",
         )
         .bind(locator)
         .fetch_optional(&self.pool)
         .await
-        .map_err(|e| RepositoryError::Internal(e.to_string()))?;
+        .map_err(RepositoryError::storage)?;
 
         row.map(Study::try_from).transpose()
     }
@@ -118,15 +123,15 @@ impl StudyRepository for PgStudyRepository {
     #[instrument(skip(self))]
     async fn list_for_user(&self, user_id: &str) -> Result<Vec<Study>, RepositoryError> {
         let rows = sqlx::query_as::<_, StudyRow>(
-            r#"SELECT s.* FROM studies s
+            r"SELECT s.* FROM studies s
                JOIN user_studies us ON us.study_id = s.id
                WHERE us.user_id = $1
-               ORDER BY s.updated_at DESC"#,
+               ORDER BY s.updated_at DESC",
         )
         .bind(user_id)
         .fetch_all(&self.pool)
         .await
-        .map_err(|e| RepositoryError::Internal(e.to_string()))?;
+        .map_err(RepositoryError::storage)?;
 
         rows.into_iter().map(Study::try_from).collect()
     }
@@ -134,13 +139,13 @@ impl StudyRepository for PgStudyRepository {
     #[instrument(skip(self))]
     async fn list_open(&self) -> Result<Vec<Study>, RepositoryError> {
         let rows = sqlx::query_as::<_, StudyRow>(
-            r#"SELECT * FROM studies
+            r"SELECT * FROM studies
                WHERE status <> 'closed'
-               ORDER BY updated_at DESC"#,
+               ORDER BY updated_at DESC",
         )
         .fetch_all(&self.pool)
         .await
-        .map_err(|e| RepositoryError::Internal(e.to_string()))?;
+        .map_err(RepositoryError::storage)?;
 
         rows.into_iter().map(Study::try_from).collect()
     }
@@ -151,7 +156,7 @@ impl StudyRepository for PgStudyRepository {
             .bind(id)
             .execute(&self.pool)
             .await
-            .map_err(|e| RepositoryError::Internal(e.to_string()))?;
+            .map_err(RepositoryError::storage)?;
         Ok(())
     }
 }

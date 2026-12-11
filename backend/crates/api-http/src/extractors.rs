@@ -4,7 +4,7 @@ use axum::extract::FromRequestParts;
 use axum::http::StatusCode;
 use axum::http::request::Parts;
 
-/// Normalize an email-form identity: trim surrounding whitespace and lowercase.
+/// Normalizes an email-form identity: trims surrounding whitespace and lowercases.
 ///
 /// Google addresses are case-insensitive; applying this at every boundary that
 /// ingests an email keeps a single person from acquiring divergent identities
@@ -20,11 +20,13 @@ pub(crate) fn normalize_email(raw: &str) -> String {
 /// successful OAuth/OIDC auth — requests without it are rejected with 401.
 /// In debug builds, falls back to `"system"` for local development.
 ///
-/// The identity is normalized ([`normalize_email`]) so downstream comparisons
+/// The identity is lowercased and trimmed so downstream comparisons
 /// against stored membership rows use one canonical form.
 pub struct AuthUser(pub String);
 
 impl AuthUser {
+    /// The normalized user ID.
+    #[must_use]
     pub fn id(&self) -> &str {
         &self.0
     }
@@ -36,14 +38,17 @@ where
 {
     type Rejection = (StatusCode, &'static str);
 
-    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+    fn from_request_parts(
+        parts: &mut Parts,
+        _state: &S,
+    ) -> impl Future<Output = Result<Self, Self::Rejection>> + Send {
         let header_value = parts
             .headers
             .get("X-Vouch-User")
             .and_then(|v| v.to_str().ok())
-            .map(|s| s.to_owned());
+            .map(str::to_owned);
 
-        match header_value {
+        std::future::ready(match header_value {
             Some(user_id) => Ok(AuthUser(normalize_email(&user_id))),
             None => {
                 #[cfg(debug_assertions)]
@@ -58,7 +63,7 @@ where
                     Err((StatusCode::UNAUTHORIZED, "missing authentication header"))
                 }
             }
-        }
+        })
     }
 }
 
@@ -75,6 +80,11 @@ mod tests {
         let request = builder.body(()).unwrap();
         let (mut parts, ()) = request.into_parts();
         AuthUser::from_request_parts(&mut parts, &()).await
+    }
+
+    #[test]
+    fn normalize_email_trims_and_lowercases() {
+        assert_eq!(normalize_email("  Alice@Example.COM "), "alice@example.com");
     }
 
     #[tokio::test]

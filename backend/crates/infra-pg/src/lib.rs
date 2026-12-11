@@ -3,17 +3,19 @@
 //! Implements the repository port traits defined in `core::ports` against
 //! PostgreSQL via sqlx.
 
-pub mod audit_repo;
-pub mod demographics;
-pub mod error;
-pub mod locator_repo;
-pub mod pool;
-pub mod randomization_repo;
-pub mod study_repo;
-pub mod user_study_repo;
+mod audit_repo;
+mod datasets;
+mod error;
+mod locator_repo;
+mod pool;
+mod randomization_repo;
+mod study_repo;
+mod user_study_repo;
 
 pub use audit_repo::PgAuditRepository;
-pub use demographics::PgDemographicsRepository;
+pub use datasets::{
+    DatabaseFailure, PgDatasetRepository, RefreshLock, RefreshRun, RefreshStoreError, RefreshTarget,
+};
 pub use locator_repo::PgLocatorRepository;
 pub use pool::{create_pool, run_migrations};
 pub use randomization_repo::PgRandomizationRepository;

@@ -1,6 +1,7 @@
 //! System status endpoint — reports infrastructure health and TLS certificate validity.
 
-use std::sync::Arc;
+use std::error::Error;
+use std::path::Path;
 use std::time::Instant;
 
 use axum::Json;
@@ -18,41 +19,60 @@ use crate::AppState;
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SystemStatus {
+    /// Aggregate health across services and TLS.
     pub status: OverallStatus,
+    /// Seconds since the server started.
     pub uptime_seconds: u64,
+    /// Server clock at the time of the check.
     pub server_time: DateTime<Utc>,
+    /// Per-service health.
     pub services: ServiceStatuses,
+    /// TLS certificate status.
     pub tls: TlsStatus,
 }
 
+/// Aggregate health of the deployment.
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum OverallStatus {
+    /// Every service is up and TLS is fine.
     Healthy,
+    /// Either the services or TLS are unhealthy, not both.
     Degraded,
+    /// Both the services and TLS are unhealthy.
     Unhealthy,
 }
 
+/// Health of each backing service.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServiceStatuses {
+    /// PostgreSQL probe result.
     pub postgres: ServiceHealth,
+    /// Redis probe result.
     pub redis: ServiceHealth,
 }
 
+/// Result of probing one service.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServiceHealth {
+    /// Whether the service answered.
     pub status: ServiceStatus,
+    /// Round-trip time of the probe in milliseconds.
     pub latency_ms: u64,
+    /// Failure reported by the probe; omitted when the service is up.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
+/// Whether a service answered its probe.
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum ServiceStatus {
+    /// The probe succeeded.
     Up,
+    /// The probe failed.
     Down,
 }
 
@@ -66,7 +86,10 @@ pub enum TlsStatus {
     NotConfigured,
     /// A cert path was configured but could not be read or parsed. This is a
     /// deployment problem worth surfacing, not a benign "off" state.
-    Error { message: String },
+    Error {
+        /// What went wrong reading or parsing the certificate.
+        message: String,
+    },
     /// The certificate chain was read successfully.
     Ok(TlsInfo),
 }
@@ -95,14 +118,14 @@ pub struct TlsInfo {
 }
 
 /// `GET /api/v1/system/status` — comprehensive system health check.
-pub async fn get_system_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+pub async fn get_system_status(State(state): State<AppState>) -> impl IntoResponse {
     let now = Utc::now();
 
     let postgres = probe(state.pg_health.as_ref()).await;
     let redis = probe(state.redis_health.as_ref()).await;
 
     // TLS certificate check
-    let tls = read_tls_status(&state.cert_path);
+    let tls = read_tls_status(state.cert_path.as_deref());
 
     // Overall status. A configured-but-broken cert (Error) or one within its
     // final week degrades health; a NotConfigured cert is treated as fine
@@ -132,11 +155,11 @@ pub async fn get_system_status(State(state): State<Arc<AppState>>) -> impl IntoR
     })
 }
 
-/// Ping a service and report its status alongside the measured latency.
+/// Pings a service and reports its status alongside the measured latency.
 async fn probe(service: &dyn HealthCheckable) -> ServiceHealth {
     let start = Instant::now();
     let result = service.ping().await;
-    let latency_ms = start.elapsed().as_millis() as u64;
+    let latency_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
     match result {
         Ok(()) => ServiceHealth {
             status: ServiceStatus::Up,
@@ -146,26 +169,30 @@ async fn probe(service: &dyn HealthCheckable) -> ServiceHealth {
         Err(e) => ServiceHealth {
             status: ServiceStatus::Down,
             latency_ms,
-            error: Some(e),
+            // The dashboard shows the driver's message, not the classification.
+            error: Some(
+                e.source()
+                    .map_or_else(|| e.to_string(), ToString::to_string),
+            ),
         },
     }
 }
 
-/// Read and parse the TLS certificate chain at `cert_path`.
+/// Reads and parses the TLS certificate chain at `cert_path`.
 ///
 /// Reports the soonest-expiring certificate across the whole chain so an
 /// expiring intermediate is not masked by a longer-lived leaf. Distinguishes
 /// "not configured" from genuine read/parse errors so the dashboard can flag
 /// deployment problems rather than silently showing nothing.
-fn read_tls_status(cert_path: &Option<String>) -> TlsStatus {
-    let Some(path) = cert_path.as_ref() else {
+fn read_tls_status(cert_path: Option<&Path>) -> TlsStatus {
+    let Some(path) = cert_path else {
         return TlsStatus::NotConfigured;
     };
 
     let contents = match std::fs::read(path) {
         Ok(c) => c,
         Err(e) => {
-            warn!(path, error = %e, "failed to read TLS certificate");
+            warn!(path = %path.display(), error = %e, "failed to read TLS certificate");
             return TlsStatus::Error {
                 message: format!("cannot read certificate file: {e}"),
             };
@@ -186,7 +213,7 @@ fn read_tls_status(cert_path: &Option<String>) -> TlsStatus {
     let cert_blocks: Vec<_> = blocks.iter().filter(|b| b.tag() == "CERTIFICATE").collect();
 
     if cert_blocks.is_empty() {
-        warn!(path, "PEM contained no CERTIFICATE blocks");
+        warn!(path = %path.display(), "PEM contained no CERTIFICATE blocks");
         return TlsStatus::Error {
             message: "no certificates found in PEM file".to_owned(),
         };
@@ -239,7 +266,7 @@ struct CertValidity {
     not_after: DateTime<Utc>,
 }
 
-/// Summarize a certificate chain into a [`TlsInfo`], reporting the
+/// Summarizes a certificate chain into a [`TlsInfo`], reporting the
 /// soonest-expiring certificate and treating the chain as valid only if every
 /// certificate is currently within its validity window.
 ///
@@ -275,12 +302,12 @@ mod tests {
 
     #[test]
     fn unconfigured_path_is_not_configured() {
-        assert!(matches!(read_tls_status(&None), TlsStatus::NotConfigured));
+        assert!(matches!(read_tls_status(None), TlsStatus::NotConfigured));
     }
 
     #[test]
     fn missing_file_is_an_error() {
-        let status = read_tls_status(&Some("/nonexistent/cert.pem".to_owned()));
+        let status = read_tls_status(Some(Path::new("/nonexistent/cert.pem")));
         assert!(matches!(status, TlsStatus::Error { .. }));
     }
 
@@ -289,7 +316,7 @@ mod tests {
         let dir = std::env::temp_dir();
         let path = dir.join("pocr-test-garbage.pem");
         std::fs::write(&path, b"not a pem file").unwrap();
-        let status = read_tls_status(&Some(path.to_string_lossy().into_owned()));
+        let status = read_tls_status(Some(&path));
         let _ = std::fs::remove_file(&path);
         assert!(matches!(status, TlsStatus::Error { .. }));
     }

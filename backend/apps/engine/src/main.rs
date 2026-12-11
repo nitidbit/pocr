@@ -1,48 +1,60 @@
+//! The `pocr-engine` binary: configures dependencies from the environment and
+//! serves the HTTP API.
+
 use std::env;
 use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::process::ExitCode;
 use std::sync::Arc;
 
 use axum::serve;
 use pocr_core::environment::{Environment, EnvironmentMap};
-use pocr_engine::error::{EngineError, EngineResult};
-use pocr_engine::health::{PgHealthCheck, RedisHealthCheck};
-use pocr_engine::service::Engine;
+use pocr_engine::Engine;
+use pocr_engine::{EngineError, EngineResult};
+use pocr_engine::{PgHealthCheck, RedisHealthCheck};
 use tokio::net::TcpListener;
-use tracing::info;
+use tracing::{error, info};
 
 #[tokio::main]
-async fn main() -> EngineResult<()> {
+async fn main() -> ExitCode {
     let _guard = observability::init(observability::Config {
         default_filter: "info,sqlx=warn,hyper=warn,tower_http=trace",
         ..observability::Config::for_service("pocr-engine")
     });
 
+    match run().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            error!(error = %format!("{:#}", anyhow::Error::from(e)), "engine failed");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run() -> EngineResult<()> {
     let host = env::var("HOST").unwrap_or_else(|_| "0.0.0.0".into());
     let port = env::var("API_PORT").unwrap_or_else(|_| "3000".into());
-    let _grpc_port = env::var("GRPC_PORT").unwrap_or_else(|_| "50051".into());
     let database_url = resolve_secret("DATABASE_URL", "postgres://pocr:pocr@localhost:5432/pocr")?;
     let redis_url = resolve_secret("REDIS_URL", "redis://localhost:6379")?;
 
-    let addr: SocketAddr = format!("{host}:{port}")
+    let address = format!("{host}:{port}");
+    let addr: SocketAddr = address
         .parse()
-        .map_err(|e| EngineError::Unknown(format!("invalid address {host}:{port}: {e}")))?;
+        .map_err(|source| EngineError::InvalidAddress { address, source })?;
 
     // Initialize PostgreSQL
     let pg_pool = infra_pg::create_pool(&database_url)
         .await
-        .map_err(|e| EngineError::Unknown(format!("failed to connect to database: {e}")))?;
+        .map_err(EngineError::Database)?;
 
     infra_pg::run_migrations(&pg_pool)
         .await
-        .map_err(|e| EngineError::Unknown(format!("failed to run migrations: {e}")))?;
+        .map_err(EngineError::Migrations)?;
 
     info!(event_type = "database.ready", "database ready");
 
     // Initialize Redis
-    let redis_pool = Arc::new(
-        infra_redis::RedisPool::new(&redis_url)
-            .map_err(|e| EngineError::Unknown(format!("failed to connect to redis: {e}")))?,
-    );
+    let redis_pool = Arc::new(infra_redis::RedisPool::new(&redis_url).map_err(EngineError::Redis)?);
 
     // JWT secret for study sharing
     let jwt_secret = resolve_secret("JWT_SECRET", "pocr-dev-secret-change-in-production")?;
@@ -53,15 +65,16 @@ async fn main() -> EngineResult<()> {
     let user_study_repo = Arc::new(infra_pg::PgUserStudyRepository::new(pg_pool.clone()));
     let audit_repo = Arc::new(infra_pg::PgAuditRepository::new(pg_pool.clone()));
     let locator_repo = Arc::new(infra_pg::PgLocatorRepository::new(pg_pool.clone()));
-    let demographics_repo = Arc::new(infra_pg::PgDemographicsRepository::new(pg_pool.clone()));
-    let block_cache = Arc::new(infra_redis::RedisBlockCache::new(redis_pool.clone()));
-    let study_cache = Arc::new(infra_redis::RedisStudyCache::new(redis_pool.clone()));
+    let block_cache = Arc::new(infra_redis::RedisBlockCache::new(Arc::clone(&redis_pool)));
+    let study_cache = Arc::new(infra_redis::RedisStudyCache::new(Arc::clone(&redis_pool)));
     let pg_health = Arc::new(PgHealthCheck::new(pg_pool.clone()));
     let redis_health = Arc::new(RedisHealthCheck::new(redis_pool));
 
     // Build randomization service
-    let randomization_service =
-        Arc::new(Engine::new(randomization_repo.clone(), block_cache.clone()));
+    let randomization_service = Arc::new(Engine::new(
+        Arc::clone(&randomization_repo) as _,
+        Arc::clone(&block_cache) as _,
+    ));
 
     // Parse the fhirServer URL → environment map (fails closed on unknown URLs).
     let environment_map = parse_environment_map(env::var("FHIR_ENV_MAP").ok().as_deref());
@@ -83,10 +96,21 @@ async fn main() -> EngineResult<()> {
     }
 
     // TLS certificate path (optional — mounted in production)
-    let cert_path = env::var("CERT_PATH").ok();
+    let cert_path = env::var_os("CERT_PATH").map(|path| PathBuf::from(path).into());
 
     // Build app state
-    let state = Arc::new(api_http::AppState {
+    let datasets = api_http::DatasetsState {
+        catalog: Arc::new(
+            infra_datasets::from_env()
+                .map_err(EngineError::Catalog)?
+                .unwrap_or_default(),
+        ),
+        datasets: Arc::new(infra_pg::PgDatasetRepository::new(pg_pool.clone())),
+        members: Arc::clone(&user_study_repo) as _,
+        studies: Arc::clone(&study_repo) as _,
+        audit: Arc::clone(&audit_repo) as _,
+    };
+    let state = api_http::AppState {
         study_repo,
         randomization_repo,
         block_cache,
@@ -94,34 +118,34 @@ async fn main() -> EngineResult<()> {
         audit_repo,
         locator_repo,
         randomization_service,
-        demographics_repo,
         study_cache,
-        environment_map,
+        environment_map: Arc::new(environment_map),
         pg_health,
         redis_health,
-        jwt_secret,
+        jwt_secret: jwt_secret.into(),
         cert_path,
+        datasets,
         started_at: std::time::Instant::now(),
         cds,
-    });
+    };
 
     let app = api_http::app(state);
     let listener = TcpListener::bind(addr)
         .await
-        .map_err(|e| EngineError::Unknown(format!("failed to bind {addr}: {e}")))?;
+        .map_err(|source| EngineError::Bind { addr, source })?;
 
     info!(event_type = "server.started", %addr, "server listening");
 
     serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await
-        .map_err(|e| EngineError::Unknown(e.to_string()))?;
+        .map_err(EngineError::Serve)?;
 
     info!("server shut down");
     Ok(())
 }
 
-/// Resolve a secret (connection URL or key) supplied directly or via a secret file.
+/// Resolves a secret (connection URL or key) supplied directly or via a secret file.
 ///
 /// Resolution order for a variable named `var`:
 /// 1. `<var>_FILE` — read the file, trim whitespace, and use its contents (the
@@ -133,12 +157,15 @@ async fn main() -> EngineResult<()> {
 ///
 /// # Errors
 ///
-/// Return [`EngineError::Unknown`] if `<var>_FILE` is set but cannot be read.
+/// Returns [`EngineError::SecretFile`] if `<var>_FILE` is set but cannot be read.
 fn resolve_secret(var: &str, dev_default: &str) -> EngineResult<String> {
     if let Ok(path) = env::var(format!("{var}_FILE")) {
-        let contents = std::fs::read_to_string(&path).map_err(|e| {
-            EngineError::Unknown(format!("failed to read {var}_FILE at {path}: {e}"))
-        })?;
+        let contents =
+            std::fs::read_to_string(&path).map_err(|source| EngineError::SecretFile {
+                variable: var.to_owned(),
+                path: path.into(),
+                source,
+            })?;
         return Ok(contents.trim().to_owned());
     }
 
@@ -158,7 +185,7 @@ fn resolve_secret(var: &str, dev_default: &str) -> EngineResult<String> {
     }
 }
 
-/// Parse the `FHIR_ENV_MAP` variable into an [`EnvironmentMap`].
+/// Parses the `FHIR_ENV_MAP` variable into an [`EnvironmentMap`].
 ///
 /// Format: semicolon-separated `prefix=environment` pairs, where environment
 /// is `production` or `nonproduction`. Example:
@@ -188,7 +215,7 @@ fn parse_environment_map(raw: Option<&str>) -> EnvironmentMap {
     EnvironmentMap::new(entries)
 }
 
-/// Wait for SIGTERM or ctrl_c, whichever arrives first.
+/// Waits for SIGTERM or `ctrl_c`, whichever arrives first.
 async fn shutdown_signal() {
     let ctrl_c = tokio::signal::ctrl_c();
 

@@ -1,13 +1,22 @@
+//! Process-wide tracing setup shared by every POCR binary.
+//!
+//! [`init`] installs the global subscriber; hold the returned [`Guard`] for
+//! the lifetime of the process so buffered log output is flushed on exit.
+
 use tracing::{Level, info};
 use tracing_subscriber::{EnvFilter, Layer, layer::SubscriberExt, util::SubscriberInitExt};
 
+/// Output format for log events.
 #[derive(Clone, Copy, Debug)]
 pub enum LogFormat {
+    /// Human-readable multi-line output.
     Pretty,
+    /// One JSON object per event.
     Json,
 }
 
-#[derive(Clone, Debug)]
+/// Tracing configuration for a single process.
+#[derive(Clone, Copy, Debug)]
 pub struct Config {
     /// Human-identifiable name for this process (api/worker/migrator/etc).
     pub service_name: &'static str,
@@ -26,6 +35,9 @@ pub struct Config {
 }
 
 impl Config {
+    /// Returns the defaults for `service_name`: `info` filter, pretty
+    /// format, no span events, non-blocking writer.
+    #[must_use]
     pub fn for_service(service_name: &'static str) -> Self {
         Self {
             service_name,
@@ -36,11 +48,18 @@ impl Config {
         }
     }
 
-    /// Environment overrides:
-    /// - LOG_JSON: true/false-ish values override cfg.format
-    /// - LOG_SPAN_EVENTS: true/false-ish values override cfg.span_events
+    /// Returns the [`Config::for_service`] defaults with environment overrides.
     ///
-    /// Unset => keep defaults.
+    /// - `LOG_JSON`: a boolean value overrides [`Config::format`].
+    /// - `LOG_SPAN_EVENTS`: a boolean value overrides [`Config::span_events`].
+    ///
+    /// Unset variables keep the defaults.
+    ///
+    /// # Panics
+    ///
+    /// Panics if either variable is set to a value that is not a recognized
+    /// boolean (`1`, `true`, `t`, `yes`, `y`, `on` or their negations).
+    #[must_use]
     pub fn from_env(service_name: &'static str) -> Self {
         let mut cfg = Self::for_service(service_name);
 
@@ -60,12 +79,25 @@ impl Config {
     }
 }
 
-/// Hold guards/resources that must live for the entire process lifetime.
+/// Holds guards and resources that must live for the entire process lifetime.
+///
+/// Dropping the guard flushes the non-blocking writer and exits the root span.
+#[derive(Debug)]
 pub struct Guard {
     _non_blocking: Option<tracing_appender::non_blocking::WorkerGuard>,
     _root: tracing::span::EnteredSpan,
 }
 
+/// Installs the global tracing subscriber described by `cfg`.
+///
+/// `RUST_LOG` takes precedence over [`Config::default_filter`]. Events from
+/// the `tiberius` driver are always dropped because they can carry raw server
+/// messages and row data.
+///
+/// # Panics
+///
+/// Panics if a global subscriber is already installed.
+#[must_use = "dropping the guard stops log flushing and exits the root span"]
 pub fn init(cfg: Config) -> Guard {
     let env_filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(cfg.default_filter));
@@ -125,6 +157,7 @@ pub fn init(cfg: Config) -> Guard {
     };
 
     tracing_subscriber::registry()
+        .with(database_log_filter())
         .with(env_filter)
         .with(err_layer)
         .with(fmt_layer)
@@ -145,14 +178,15 @@ enum Writer {
     NonBlocking(tracing_appender::non_blocking::NonBlocking),
 }
 
-/// Returns:
-/// - Some(true) / Some(false) if the var is set and parses
-/// - None if the var is unset or invalid
+/// Parses a boolean environment variable.
 ///
-/// Accepted true:  1, true, t, yes, y, on  (case-insensitive)
-/// Accepted false: 0, false, f, no, n, off (case-insensitive)
+/// Returns `None` if the variable is unset. Accepted true values are `1`,
+/// `true`, `t`, `yes`, `y`, `on`; accepted false values are `0`, `false`,
+/// `f`, `no`, `n`, `off` (case-insensitive).
 ///
-/// Panics if the var is set but has an invalid value.
+/// # Panics
+///
+/// Panics if the variable is set to any other value.
 fn env_bool(key: &str) -> Option<bool> {
     let raw = std::env::var_os(key)?;
     let s = raw.to_string_lossy().trim().to_ascii_lowercase();
@@ -166,4 +200,47 @@ fn env_bool(key: &str) -> Option<bool> {
     };
 
     Some(v)
+}
+
+fn database_log_filter<S: tracing::Subscriber>() -> impl Layer<S> {
+    // Tiberius emits raw server messages at ERROR/INFO and row data at TRACE.
+    // Application errors preserve safe categories and server codes instead.
+    tracing_subscriber::filter::filter_fn(|metadata| {
+        metadata.target() != "tiberius" && !metadata.target().starts_with("tiberius::")
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use tracing::Subscriber;
+    use tracing_subscriber::layer::Context;
+
+    struct EventCount(Arc<AtomicUsize>);
+
+    impl<S: Subscriber> Layer<S> for EventCount {
+        fn on_event(&self, _: &tracing::Event<'_>, _: Context<'_, S>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn database_driver_events_are_suppressed_even_at_trace_level() {
+        let count = Arc::new(AtomicUsize::new(0));
+        let subscriber = tracing_subscriber::registry()
+            .with(database_log_filter())
+            .with(EventCount(Arc::clone(&count)));
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::error!(target: "tiberius::tds::stream::token", "sensitive server error");
+            tracing::trace!(target: "tiberius::tds::stream::token", "sensitive row data");
+            tracing::info!(target: "tiberius", "sensitive server message");
+            assert_eq!(count.load(Ordering::Relaxed), 0);
+            tracing::error!(target: "infra_caboodle", "sanitized application error");
+            assert_eq!(count.load(Ordering::Relaxed), 1);
+        });
+    }
 }

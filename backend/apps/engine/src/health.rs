@@ -1,17 +1,21 @@
-//! Health check adapters — implement `HealthCheckable` for PostgreSQL and Redis.
+//! Health check adapters that implement `HealthCheckable` for PostgreSQL and Redis.
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use infra_redis::RedisPool;
+use pocr_core::ports::RepositoryError;
 use sqlx::PgPool;
 
-/// Adapter to check PostgreSQL connectivity via the `HealthCheckable` trait.
+/// Checks PostgreSQL connectivity via the `HealthCheckable` trait.
+#[derive(Debug)]
 pub struct PgHealthCheck {
     pool: PgPool,
 }
 
 impl PgHealthCheck {
+    /// Creates a check that pings through `pool`.
+    #[must_use]
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
     }
@@ -19,21 +23,24 @@ impl PgHealthCheck {
 
 #[async_trait]
 impl pocr_core::ports::HealthCheckable for PgHealthCheck {
-    async fn ping(&self) -> Result<(), String> {
+    async fn ping(&self) -> Result<(), RepositoryError> {
         sqlx::query("SELECT 1")
             .execute(&self.pool)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(RepositoryError::storage)?;
         Ok(())
     }
 }
 
-/// Adapter to check Redis connectivity via the `HealthCheckable` trait.
+/// Checks Redis connectivity via the `HealthCheckable` trait.
+#[derive(Debug)]
 pub struct RedisHealthCheck {
     pool: Arc<RedisPool>,
 }
 
 impl RedisHealthCheck {
+    /// Creates a check that pings through `pool`.
+    #[must_use]
     pub fn new(pool: Arc<RedisPool>) -> Self {
         Self { pool }
     }
@@ -41,12 +48,16 @@ impl RedisHealthCheck {
 
 #[async_trait]
 impl pocr_core::ports::HealthCheckable for RedisHealthCheck {
-    async fn ping(&self) -> Result<(), String> {
-        let mut conn = self.pool.connection().await.map_err(|e| e.to_string())?;
+    async fn ping(&self) -> Result<(), RepositoryError> {
+        let mut conn = self
+            .pool
+            .connection()
+            .await
+            .map_err(RepositoryError::connection)?;
         redis::cmd("PING")
             .query_async::<String>(&mut conn)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(RepositoryError::storage)?;
         Ok(())
     }
 }

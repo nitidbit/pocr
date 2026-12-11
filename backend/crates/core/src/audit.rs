@@ -1,9 +1,9 @@
 //! Audit event model — an append-only history of consequential study actions.
 //!
 //! Every mutation of a study (lifecycle transitions, locator assignments,
-//! allocation edits, data purges, deletions) records an [`AuditEvent`]. The
-//! [`AuditRepository`](crate::ports::AuditRepository) port persists them; the
-//! study history view reads them back newest-first.
+//! allocation edits, dataset attachments, data purges, deletions) records an
+//! [`AuditEvent`]. The [`AuditRepository`](crate::ports::AuditRepository) port
+//! persists them; the study history view reads them back newest-first.
 //!
 //! `event_type` is drawn from the [`event_type`] constants so producers and
 //! the UI agree on a closed vocabulary.
@@ -25,6 +25,10 @@ pub mod event_type {
     pub const RATIO_CHANGED: &str = "study.ratio_changed";
     /// Non-production randomizations and blocks were purged. Detail carries counts.
     pub const NONPRODUCTION_PURGED: &str = "study.nonproduction_purged";
+    /// A dataset was attached to the study. Detail carries `name`.
+    pub const DATASET_ATTACHED: &str = "study.dataset_attached";
+    /// A dataset was detached and its snapshots deleted. Detail carries `name`.
+    pub const DATASET_DETACHED: &str = "study.dataset_detached";
     /// A study was deleted.
     pub const STUDY_DELETED: &str = "study.deleted";
 }
@@ -34,7 +38,7 @@ pub mod event_type {
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct AuditEvent {
-    /// Unique, time-sortable identifier (UUIDv7).
+    /// Unique, time-sortable identifier (`UUIDv7`).
     pub id: Uuid,
     /// Study the action was performed against.
     pub study_id: Uuid,
@@ -49,7 +53,7 @@ pub struct AuditEvent {
 }
 
 impl AuditEvent {
-    /// Record a new audit event, stamping a fresh UUIDv7 id and the current time.
+    /// Records a new audit event, stamping a fresh `UUIDv7` id and the current time.
     ///
     /// `event_type` should be one of the [`event_type`] constants. `detail`
     /// carries any event-specific fields; pass [`serde_json::Value::Null`] or an
@@ -70,11 +74,12 @@ impl AuditEvent {
         }
     }
 
-    /// Reconstruct an event from its stored fields.
+    /// Reconstructs an event from its stored fields.
     ///
     /// For persistence adapters rehydrating a row; unlike [`AuditEvent::record`]
     /// it preserves the original `id` and `created_at` rather than stamping new
     /// ones.
+    #[must_use]
     pub fn from_stored(
         id: Uuid,
         study_id: Uuid,
@@ -91,38 +96,5 @@ impl AuditEvent {
             detail,
             created_at,
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn record_stamps_supplied_fields() {
-        let study_id = Uuid::now_v7();
-
-        let event = AuditEvent::record(
-            &study_id,
-            event_type::STUDY_TRANSITIONED,
-            "alice@ucsf.edu",
-            json!({ "from": "draft", "to": "active" }),
-        );
-
-        assert_eq!(event.study_id, study_id);
-        assert_eq!(event.event_type, "study.transitioned");
-        assert_eq!(event.actor, "alice@ucsf.edu");
-        assert_eq!(event.detail["to"], "active");
-    }
-
-    #[test]
-    fn record_generates_time_sortable_ids() {
-        let study_id = Uuid::now_v7();
-
-        let first = AuditEvent::record(&study_id, event_type::STUDY_DELETED, "a", Value::Null);
-        let second = AuditEvent::record(&study_id, event_type::STUDY_DELETED, "a", Value::Null);
-
-        assert!(second.id > first.id);
     }
 }

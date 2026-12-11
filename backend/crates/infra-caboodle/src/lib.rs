@@ -1,14 +1,11 @@
-//! Caboodle (Epic MS-SQL data warehouse) integration layer.
-//!
-//! Provide connection management and query functions for pulling
-//! patient demographics from Caboodle's dimensional model.
+//! Caboodle (Epic MS-SQL data warehouse) integration: connection management and dataset procedure execution.
 
-pub mod config;
-pub mod connection;
-pub mod error;
-pub mod queries;
+mod config;
+mod connection;
+mod datasets;
+mod error;
 
 pub use config::CaboodleConfig;
 pub use connection::CaboodleClient;
-pub use error::{CaboodleError, CaboodleResult};
-pub use queries::CaboodleDemographics;
+pub use datasets::execute_dataset;
+pub use error::{CaboodleError, CaboodleResult, DriverFailure};

@@ -2,6 +2,7 @@
 name = "infra-pg"
 version = "0.1.0"
 edition = "2024"
+publish = false
 
 [dependencies]
 pocr-core = { path = "../core" }
@@ -16,3 +17,7 @@ uuid.workspace = true
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+infra-datasets = { path = "../infra-datasets" }
+tokio.workspace = true
