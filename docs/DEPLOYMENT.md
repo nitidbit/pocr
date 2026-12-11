@@ -7,6 +7,10 @@ to production.
 production stack is
 `compose.yaml`; hot-reload dev is `compose.dev.yaml`.
 
+> **Other sites:** this runbook deploys from a source checkout with the root
+> `compose.yaml`. To install from a release bundle with prebuilt images, follow
+> [install.md](install.md) instead.
+
 > **Convention:** commands are run from the repo root on the Linux host unless a
 > `cd` says otherwise. `$` = unprivileged shell; prefix `sudo` where your
 > `docker` install requires it.

@@ -37,8 +37,8 @@ Known gaps:
 **Previous status:** "Recognized need. CSV export exists; admin portal needs being explored."
 
 **Verified status: Monitoring page is real; CSV export claim is false.**
-- Built: per-study monitor tab with arm counts/percentages, demographic balance with color-coded SMD badges, and recent randomizations — all from live endpoints (`frontend/src/routes/_app/studies/$studyId/monitor.tsx`). System health page (PG/Redis status + latency, TLS cert expiry) polling every 30s.
-- **CSV export does not exist anywhere** — no export code in frontend or backend (repo-wide grep clean).
+- Built: per-study monitor tab with arm counts/percentages, dataset reports (for example demographic balance with SMD, when a dataset is attached and synced; see #3), and recent randomizations — all from live endpoints (`frontend/src/routes/_app/studies/$studyId/monitor.tsx`). System health page (PG/Redis status + latency, TLS cert expiry) polling every 30s.
+- **CSV export of assignments does not exist.** Attached datasets do download as CSV (`GET /studies/{id}/datasets/{name}/download`), limited to the roles in the dataset's `allow_download`.
 - No alerts of any kind; no true real-time (30s stale-time, no push/refetch on the monitor).
 
 ## 3. Caboodle integration (Epic EDW) 🟡⚠️
@@ -49,9 +49,11 @@ Known gaps:
 
 **Sprint history:** Sprint 2 work. Note the implication: what the sprint actually delivered is the *pull*-direction demographics sync described below, so either the team deliberately reinterpreted this item or the doc's push-to-Caboodle description is off — worth confirming with the manager which direction is the actual requirement.
 
-**Verified status: Built in the OPPOSITE direction, and not deployed.** The `backend/crates/infra-caboodle` crate **pulls** demographics (PatientDim), race, insurance, and flowsheet BMI **from** Caboodle (MS-SQL via tiberius) and a `pocr-sync` binary upserts them into POCR's own `patient_demographics` table to power the balance report. **Nothing pushes randomization data to Caboodle.**
+**Verified status: Built in the OPPOSITE direction (pull), as a general "datasets" mechanism (November 2026).** A dataset is a named Caboodle stored procedure defined in a catalog on disk (`backend/datasets/`, loaded by `infra-datasets`). `pocr-sync` sends each attached study's randomizations and context to the procedure (MS-SQL via tiberius, `infra-caboodle`) and stores the result as a snapshot in Postgres; the API and the study's **Datasets** tab serve snapshots, per-arm reports, and CSV downloads. Demographics is the first shipped dataset and replaced the old `patient_demographics` pipeline and `/balance` endpoint. **Nothing pushes randomization data to Caboodle.**
 
-Production-readiness gaps: TLS cert validation disabled (`trust_cert()`), no retries/timeouts/pooling, zero tests, N+1 query for BMI, and `pocr-sync` is a one-shot binary that is **not in either compose file, not built into any Docker image, and has no scheduler** — it can only be run manually.
+Improved since the first audit: TLS certificates are validated unless `CABOODLE_TRUST_SERVER_CERTIFICATE=true`, connections and procedures have timeouts, and there are unit tests plus Postgres- and SQL Server-backed tests (which need disposable databases and are ignored by default). `pocr-sync` ships in the engine image and is a profiled `sync` service in the root `compose.yaml`.
+
+Remaining gaps: `pocr-sync` is still one-shot with no built-in scheduler (run it from cron or a systemd timer; [DEPLOYMENT.md](DEPLOYMENT.md) section 4), no retries, and the `deploy/` install neither mounts a catalog nor defines the `sync` service, so datasets are off there.
 
 ## 4. Default context capture + easy mapper 🟡
 
@@ -101,7 +103,7 @@ Caveats: extraction is best-effort — missing identifiers become silent `NULL`s
 
 **Verified status: Partial — one EHR-neutral endpoint; the rest is Epic-specific.** `POST /cds-services/{study_id}` (`api-http/src/cds_hooks.rs`) reads no vendor extension: the study is in the URL and the card always names the assigned arm. It is always served; `CDS_DISCOVERY_LIST_STUDIES` only controls whether discovery lists it. The public CDS Hooks sandbox randomizes through it.
 
-Still Epic-specific: the main endpoint `POST /cds-services/randomization` finds the study and arm from `com.epic.cdshooks.request.criteria-id`; the recorded patient, CSN, and user identifiers are extracted by Epic conventions (`EXTERNAL` type text, CSN OID suffix) and stored in `epic_*` columns, which are silently `NULL` on other EHRs; balance demographics come only from Caboodle (#3); only `patient-view` is advertised; the assignment card links to `https://randomization.ucsf.edu`. The environment map (`FHIR_ENV_MAP`) is a generic URL-prefix match. `fhirAuthorization` is modeled but never used — there is **no FHIR client at all** (prefetch-only). No Cerner/Athena-specific code.
+Still Epic-specific: the main endpoint `POST /cds-services/randomization` finds the study and arm from `com.epic.cdshooks.request.criteria-id`; the recorded patient, CSN, and user identifiers are extracted by Epic conventions (`EXTERNAL` type text, CSN OID suffix) and stored as `epic_*` keys in `randomization_context`, which are silently absent on other EHRs (the FHIR patient, encounter, and user IDs and the FHIR server are recorded on any EHR); datasets, including balance demographics, come only from Caboodle (#3); only `patient-view` is advertised; the assignment card links to `https://randomization.ucsf.edu`. The environment map (`FHIR_ENV_MAP`) is a generic URL-prefix match. `fhirAuthorization` is modeled but never used — there is **no FHIR client at all** (prefetch-only). No Cerner/Athena-specific code.
 
 ## 12. Performance, scaling, and reliability 🟡⚠️
 
@@ -148,7 +150,7 @@ Reliability note: the authoritative within-block allocation pointer lives in a *
 
 **Previous status:** "Specs to be defined. CSV export exists."
 
-**Verified status: Inverted — parity is built; CSV is not.** `GET /studies/{id}/balance` computes a table-1: age/BMI per-arm mean±SD, categorical counts/percentages (sex, ethnicity, language, smoking, insurance, multi-valued race), max pairwise SMD with a 0.1 imbalance threshold, and small-cell suppression (counts <5 redacted). Well unit-tested (`api-http/src/balance.rs`, `smd.rs`) and rendered on the monitor tab. **CSV export does not exist**; the Reports page is a placeholder.
+**Verified status: Parity is built, as dataset reports; assignment CSV is not.** `GET /studies/{id}/dataset-reports` returns a table-1 per attached dataset report: per-arm mean±SD for continuous variables, counts/percentages for categorical ones, optional max pairwise SMD (`smd: true` in the report definition), and small-cell suppression. The shipped Demographics report covers age, sex, race, ethnicity, language, insurance, smoking status, and BMI. It replaced `GET /studies/{id}/balance`, is well tested, and is rendered on the monitor tab; it needs the Caboodle dataset sync (#3). Attached datasets download as CSV for permitted roles. **CSV export of assignments does not exist**; the Reports page is a placeholder.
 
 ## 17. Flowsheet row support for stratification (not MVP) ❌
 
@@ -160,7 +162,7 @@ Reliability note: the authoritative within-block allocation pointer lives in a *
 
 ## Findings not in the original doc
 
-- **gRPC is a dead path:** `crates/api-grpc` is an empty stub (placeholder function, no deps, no protos, not wired into the engine), yet the root `compose.yaml` (UCSF's deployment) publishes nginx's gRPC TLS port `:1443`, which proxies into nothing. The release bundle publishes only 443.
+- **gRPC is a dead path:** the empty `crates/api-grpc` stub was removed in November 2026, but the root `compose.yaml` (UCSF's deployment) still publishes nginx's gRPC TLS port `:1443`, and nginx still has a `grpc.conf.template`, which proxy into nothing. The release bundle publishes only 443.
 - **Frontend/backend contract drift:** study statuses (`inactive` vs backend `paused`/`closed`), phantom randomization strategies (#7), and the wizard's dropped fields (#1) indicate the API contract and UI evolved separately.
 - **Legacy migration tool:** `backend/apps/migrate` is a one-shot, idempotent Redis→Postgres ETL from the legacy engine (UUID v4→v7, manifest-tracked) with a good operator README — relevant if data ever needs re-migrating from the UCSF deployment.
 

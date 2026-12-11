@@ -126,7 +126,7 @@ In the POCR console, enter each arm's criteria record ID as its locator ([study-
 1. From a non-production Epic environment, open the chart (or do whatever fires the advisories) for several test patients.
 2. Each patient should see **exactly one** arm's advisory, and the same one every time.
 3. In the POCR console, switch to **Non-Production** and check the study's **Monitoring** tab.
-4. Ask the POCR admin to confirm the recorded identifiers (`epicPatientId`, `epicCsn`, `epicUserId`) are filled in, for example from `GET /api/v1/studies/<study-id>/randomizations?environment=nonproduction`.
+4. Ask the POCR admin to confirm the recorded identifiers are filled in: each randomization's `context` should hold `epic_patient_id`, `epic_csn`, and `epic_user_id` (alongside the `fhir_*` IDs), for example from `GET /api/v1/studies/<study-id>/randomizations?environment=nonproduction`.
 5. Purge the non-production data when done.
 
 Release the production advisories only after the study is **Active** in POCR, and retire them before closing it (see the next section for why).

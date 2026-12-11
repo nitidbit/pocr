@@ -59,7 +59,7 @@ No blinding: the CDS card states the arm, and every read endpoint returns it. Fi
 
 ### S7. PHI is stored — **Informational, for the site's privacy review**
 
-Each randomization row stores the EHR patient ID, encounter CSN, and user ID (`randomizations.epic_patient_id`, `epic_csn`, `epic_user_id`), and Redis holds a hash of the randomization unit. The optional Caboodle sync adds demographics (birth date, sex, race, ethnicity, language, insurance, BMI) to `patient_demographics`. The database volume and its backups therefore need the site's PHI handling.
+Each randomization stores the FHIR patient, encounter, and user IDs, the FHIR server URL, and (on Epic) the EHR patient ID, encounter CSN, and user ID, as rows in `randomization_context`. Redis holds a hash of the randomization unit. The optional Caboodle dataset sync adds per-patient snapshot rows to `dataset_rows`; the shipped Demographics dataset holds age, sex, race, ethnicity, language, insurance, smoking status, and BMI. The database volume and its backups therefore need the site's PHI handling.
 
 ---
 

@@ -13,7 +13,7 @@ The workflow:
 1. **Define a study** in POCR's web console: its arms and their ratio (e.g. Control 1 : Drug A 2 : Drug B 2), simple or permuted-block randomization, the unit being randomized (patient, encounter, provider), and any stratification factors (e.g. sex).
 2. **Configure the EHR** to call POCR at the right point in the workflow, sending the data POCR needs (patient, encounter, any stratification fields).
 3. **The EHR calls POCR** when that point is reached. POCR assigns an arm, records it, and returns a card the EHR shows to the clinician. Asking again for the same unit returns the same assignment.
-4. **Review** assignments and arm balance in the console. There is no export yet ([feature-status.md](feature-status.md) #16).
+4. **Review** assignments and arm balance in the console. Assignments cannot be exported yet ([feature-status.md](feature-status.md) #16).
 
 The EHR talks to POCR using **CDS Hooks**, an open HL7 standard for "the EHR asks an outside service for advice and shows the answer as a card". Epic supports it; so do other EHRs and the public CDS Hooks sandbox.
 
@@ -99,7 +99,7 @@ Work through this before scheduling an install. Each line names who usually owns
 | **Epic analyst (CDS / OPA)** | Builds the criteria and BestPractice Advisory (or rule) that calls POCR at the right moment and shows the result. | Each study |
 | **Study team / PI** | Defines arms, ratios, strata in the console; signs off that test randomizations behave as designed. | Each study |
 | **Security / privacy reviewer** | Reviews this document set, security-concerns.md, and the PHI stored. | Before go-live |
-| **Report writer** (optional) | Pulls assignment data for analysis, or wires up the optional Caboodle demographics sync. | Analysis |
+| **Report writer** (optional) | Pulls assignment data for analysis, or wires up the optional Caboodle dataset sync. | Analysis |
 
 ### Infrastructure decisions
 
