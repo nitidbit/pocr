@@ -25,7 +25,7 @@ Each release bundle includes the documentation for that release in `docs/`.
 
 | Service | Description | Ports |
 |---------|-------------|-------|
-| **engine** | Rust backend (axum HTTP + tonic gRPC), PostgreSQL storage, Redis block cache | 3000 (HTTP), 50051 (gRPC) |
+| **engine** | Rust backend (axum HTTP), PostgreSQL storage, Redis block cache | 3000 (HTTP) |
 | **app** | Vite/React SPA console, served by nginx | 8080 |
 | **postgres** | Primary storage (studies, randomizations) | 5432 |
 | **redis** | Randomization block cache | 6379 (dev host: 6380) |
@@ -39,7 +39,7 @@ The `backend` network is internal (no outbound internet); only `nginx` and
 
 | Path | Contents |
 |------|----------|
-| `backend/` | Rust workspace — `apps/` (engine, migrate, sync) and `crates/` (core domain, infra adapters, HTTP/gRPC APIs) |
+| `backend/` | Rust workspace — `apps/` (engine, sync), `crates/` (core domain, infra adapters, HTTP API), and `datasets/` (the dataset and report catalog) |
 | `frontend/` | Vite/React SPA |
 | `nginx/` | Reverse proxy config and templates |
 | `redis/` | Redis image, config, and ACL entrypoint |

@@ -43,7 +43,7 @@ test *args:
 # Lint every crate, denying warnings.
 [group('backend')]
 clippy:
-    cargo clippy --manifest-path {{backend}}/Cargo.toml --workspace -- -D warnings
+    cargo clippy --manifest-path {{backend}}/Cargo.toml --workspace --all-targets -- -D warnings
 
 # Format the workspace in place.
 [group('backend')]
@@ -66,6 +66,11 @@ fe-install:
 [group('frontend')]
 fe-dev:
     npm --prefix {{frontend}} run dev
+
+# Start the MSW dataset demo (mocked API, no backend) on port 3011.
+[group('frontend')]
+fe-demo:
+    VITE_DATASET_DEMO=true npm --prefix {{frontend}} run dev -- --host 127.0.0.1 --port 3011
 
 # Production build (typechecks as part of the build).
 [group('frontend')]
@@ -92,7 +97,7 @@ fix: fmt fe-fix
 [group('gate')]
 check:
     cargo fmt --all --manifest-path {{backend}}/Cargo.toml --check
-    cargo clippy --manifest-path {{backend}}/Cargo.toml --workspace -- -D warnings
+    cargo clippy --manifest-path {{backend}}/Cargo.toml --workspace --all-targets -- -D warnings
     cargo test --manifest-path {{backend}}/Cargo.toml
     npm --prefix {{frontend}} run check:ci
     npm --prefix {{frontend}} run build

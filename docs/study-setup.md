@@ -111,10 +111,10 @@ On the study's **Overview** tab, click **Activate Study** → **Confirm**. POCR 
 The **Monitoring** tab shows the environment selected in the **Data environment** selector:
 
 - **Balance Summary**: assignments per arm, with counts and percentages.
-- **Demographic Balance**: production only, and only if the optional Caboodle demographics sync is running ([epic-dependency.md](epic-dependency.md)). Otherwise it reads "No demographics synced yet."
+- **Dataset reports** (for example **Demographics**): shown only when a dataset is attached to the study in the **Datasets** tab and the optional Caboodle dataset sync has run ([epic-dependency.md](epic-dependency.md), [DEPLOYMENT.md](DEPLOYMENT.md) section 4). Most installs will not see this.
 - **Recent Randomizations**: the ten most recent assignments (ID, Arm, Issued At), with the total count.
 
-There is no export from the console yet ([feature-status.md](feature-status.md) #16).
+Assignments themselves cannot be exported from the console yet ([feature-status.md](feature-status.md) #16). An attached dataset can be downloaded as CSV from the **Datasets** tab by the roles its definition allows.
 
 The **History** tab lists every change to the study: status changes, locator assignments, and ratio changes, with who made them and when.
 

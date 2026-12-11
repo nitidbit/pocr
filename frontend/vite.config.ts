@@ -11,7 +11,11 @@ const config = defineConfig({
 	plugins: [
 		devtools(),
 		tailwindcss(),
-		tanstackRouter({ target: "react", autoCodeSplitting: true }),
+		tanstackRouter({
+			target: "react",
+			autoCodeSplitting: true,
+			routeFileIgnorePattern: "\\.test\\.tsx?$",
+		}),
 		viteReact(),
 	],
 	server: {
@@ -24,6 +28,7 @@ const config = defineConfig({
 	},
 	test: {
 		globals: true,
+		env: { VITE_API_URL: "http://localhost/api/v1" },
 		environment: "jsdom",
 		setupFiles: ["./src/test/setup.ts"],
 		include: ["**/*.test.{ts,tsx}"],

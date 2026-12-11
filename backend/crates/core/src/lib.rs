@@ -7,9 +7,10 @@
 
 pub mod audit;
 pub mod cds_hooks;
-pub mod demographics;
+pub mod dataset;
 pub mod environment;
 pub mod error;
 pub mod ports;
 pub mod random;
+pub mod role;
 pub mod study;

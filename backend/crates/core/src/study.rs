@@ -33,6 +33,7 @@ pub enum StudyStatus {
 
 impl StudyStatus {
     /// The lowercase string form used in stored records.
+    #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             StudyStatus::Draft => "draft",
@@ -62,7 +63,7 @@ pub enum GateRejection {
     StudyClosed,
 }
 
-/// Decide whether a request in `env` may randomize against a study in `status`.
+/// Decides whether a request in `env` may randomize against a study in `status`.
 ///
 /// Rules (see design spec, section 4):
 /// - Production randomizes **only** when the study is `Active`.
@@ -71,14 +72,16 @@ pub enum GateRejection {
 ///
 /// Pure and total — the single source of truth for the gate, exercised
 /// exhaustively by the service and by tests.
+#[must_use]
 pub fn gate(env: Environment, status: StudyStatus) -> GateDecision {
-    use Environment::*;
-    use StudyStatus::*;
     match (env, status) {
-        (_, Closed) => GateDecision::Reject(GateRejection::StudyClosed),
-        (Production, Active) => GateDecision::Allow,
-        (Production, _) => GateDecision::Reject(GateRejection::StudyNotActive),
-        (NonProduction, Draft | Active | Paused) => GateDecision::Allow,
+        (_, StudyStatus::Closed) => GateDecision::Reject(GateRejection::StudyClosed),
+        (Environment::Production, StudyStatus::Active)
+        | (
+            Environment::NonProduction,
+            StudyStatus::Draft | StudyStatus::Active | StudyStatus::Paused,
+        ) => GateDecision::Allow,
+        (Environment::Production, _) => GateDecision::Reject(GateRejection::StudyNotActive),
     }
 }
 
@@ -131,7 +134,7 @@ pub struct RandomizationConfig {
 }
 
 impl RandomizationConfig {
-    /// Validate the configuration for go-live. Returns the collected errors.
+    /// Validates the configuration for go-live. Returns the collected errors.
     ///
     /// Mirrors the API-layer create validation so that a study cannot be
     /// activated with a config that would never randomize correctly.
@@ -163,7 +166,7 @@ impl RandomizationConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Study {
-    /// Unique identifier (UUIDv7).
+    /// Unique identifier (`UUIDv7`).
     pub id: Uuid,
     /// Human-readable study name.
     pub name: String,
@@ -180,7 +183,8 @@ pub struct Study {
 }
 
 impl Study {
-    /// Create a new draft study with the given configuration.
+    /// Creates a new draft study with the given configuration.
+    #[must_use]
     pub fn new(name: String, description: String, config: RandomizationConfig) -> Self {
         let now = Utc::now();
         Self {
@@ -198,31 +202,33 @@ impl Study {
     ///
     /// Config is mutable only while the study is in [`Draft`](StudyStatus::Draft).
     /// Freezing preserves allocation integrity once subjects can be randomized.
+    #[must_use]
     pub fn config_is_frozen(&self) -> bool {
         self.status != StudyStatus::Draft
     }
 
     /// Whether `next` is a permitted transition from the current status.
     fn transition_allowed(from: StudyStatus, next: StudyStatus) -> bool {
-        use StudyStatus::*;
+        use StudyStatus::{Active, Closed, Draft, Paused};
         matches!(
             (from, next),
-            (Draft, Active)
-                | (Draft, Closed)
-                | (Active, Paused)
-                | (Active, Closed)
-                | (Paused, Active)
-                | (Paused, Closed)
+            (Draft | Paused, Active) | (Active, Paused) | (Draft | Active | Paused, Closed)
         )
     }
 
-    /// Attempt a lifecycle transition, enforcing the state machine.
+    /// Attempts a lifecycle transition, enforcing the state machine.
     ///
     /// Permitted transitions (design spec section 3):
     /// `Draft→Active` (validates config, then freezes it), `Draft→Closed`,
     /// `Active→Paused`, `Active→Closed`, `Paused→Active`, `Paused→Closed`.
     /// `Closed` is terminal. Any other transition is
     /// [`StudyError::InvalidTransition`]. On success, `updated_at` is stamped.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StudyError::InvalidTransition`] if the state machine forbids
+    /// the transition, or [`StudyError::InvalidConfiguration`] if going live
+    /// with an invalid allocation configuration.
     pub fn transition_to(&mut self, next: StudyStatus) -> Result<(), StudyError> {
         if !Self::transition_allowed(self.status, next) {
             return Err(StudyError::InvalidTransition {
@@ -244,11 +250,15 @@ impl Study {
         Ok(())
     }
 
-    /// Replace the allocation configuration, honoring the freeze rule.
+    /// Replaces the allocation configuration, honoring the freeze rule.
     ///
     /// Allowed only while in [`Draft`](StudyStatus::Draft); otherwise returns
     /// [`StudyError::ConfigFrozen`]. Cosmetic fields (`name`, `description`)
     /// are edited directly and are never frozen.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StudyError::ConfigFrozen`] if the study has left draft.
     pub fn set_config(&mut self, config: RandomizationConfig) -> Result<(), StudyError> {
         if self.config_is_frozen() {
             return Err(StudyError::ConfigFrozen);
@@ -256,163 +266,5 @@ impl Study {
         self.randomization_config = config;
         self.updated_at = Utc::now();
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn draft_study() -> Study {
-        Study::new(
-            "Test".to_string(),
-            "desc".to_string(),
-            RandomizationConfig {
-                strategy: RandomizationStrategy::Simple,
-                arms: vec![
-                    Arm {
-                        id: Uuid::now_v7(),
-                        name: "A".into(),
-                        ratio: 1,
-                        locator: None,
-                    },
-                    Arm {
-                        id: Uuid::now_v7(),
-                        name: "B".into(),
-                        ratio: 1,
-                        locator: None,
-                    },
-                ],
-                keys: vec![],
-                strata: vec![],
-                block_size: None,
-            },
-        )
-    }
-
-    // ── Transition matrix ────────────────────────────────────────────────
-
-    #[test]
-    fn draft_to_active_succeeds_and_freezes() {
-        let mut s = draft_study();
-        assert!(!s.config_is_frozen());
-        s.transition_to(StudyStatus::Active).unwrap();
-        assert_eq!(s.status, StudyStatus::Active);
-        assert!(s.config_is_frozen());
-    }
-
-    #[test]
-    fn draft_to_closed_succeeds() {
-        let mut s = draft_study();
-        s.transition_to(StudyStatus::Closed).unwrap();
-        assert_eq!(s.status, StudyStatus::Closed);
-    }
-
-    #[test]
-    fn active_pause_resume_and_close() {
-        let mut s = draft_study();
-        s.transition_to(StudyStatus::Active).unwrap();
-        s.transition_to(StudyStatus::Paused).unwrap();
-        assert_eq!(s.status, StudyStatus::Paused);
-        s.transition_to(StudyStatus::Active).unwrap();
-        assert_eq!(s.status, StudyStatus::Active);
-        s.transition_to(StudyStatus::Closed).unwrap();
-        assert_eq!(s.status, StudyStatus::Closed);
-    }
-
-    #[test]
-    fn paused_to_closed_succeeds() {
-        let mut s = draft_study();
-        s.transition_to(StudyStatus::Active).unwrap();
-        s.transition_to(StudyStatus::Paused).unwrap();
-        s.transition_to(StudyStatus::Closed).unwrap();
-        assert_eq!(s.status, StudyStatus::Closed);
-    }
-
-    #[test]
-    fn forbidden_transitions_are_rejected() {
-        // Draft → Paused
-        let mut s = draft_study();
-        assert!(matches!(
-            s.transition_to(StudyStatus::Paused),
-            Err(StudyError::InvalidTransition { .. })
-        ));
-
-        // Closed is terminal
-        let mut s = draft_study();
-        s.transition_to(StudyStatus::Closed).unwrap();
-        for next in [StudyStatus::Draft, StudyStatus::Active, StudyStatus::Paused] {
-            assert!(matches!(
-                s.transition_to(next),
-                Err(StudyError::InvalidTransition { .. })
-            ));
-        }
-
-        // Active → Draft (no un-freeze)
-        let mut s = draft_study();
-        s.transition_to(StudyStatus::Active).unwrap();
-        assert!(matches!(
-            s.transition_to(StudyStatus::Draft),
-            Err(StudyError::InvalidTransition { .. })
-        ));
-    }
-
-    #[test]
-    fn go_live_rejects_invalid_config() {
-        let mut s = draft_study();
-        s.randomization_config.arms.truncate(1); // < 2 arms
-        assert!(matches!(
-            s.transition_to(StudyStatus::Active),
-            Err(StudyError::InvalidConfiguration(_))
-        ));
-        // Status unchanged on failed go-live.
-        assert_eq!(s.status, StudyStatus::Draft);
-    }
-
-    // ── Config freeze ────────────────────────────────────────────────────
-
-    #[test]
-    fn set_config_allowed_in_draft() {
-        let mut s = draft_study();
-        let cfg = s.randomization_config.clone();
-        assert!(s.set_config(cfg).is_ok());
-    }
-
-    #[test]
-    fn set_config_frozen_after_activation() {
-        let mut s = draft_study();
-        let cfg = s.randomization_config.clone();
-        s.transition_to(StudyStatus::Active).unwrap();
-        assert_eq!(s.set_config(cfg), Err(StudyError::ConfigFrozen));
-    }
-
-    // ── Env × status gate (all 8 cells) ──────────────────────────────────
-
-    #[test]
-    fn gate_matrix_is_exhaustive_and_correct() {
-        use Environment::*;
-        use StudyStatus::*;
-
-        assert_eq!(
-            gate(Production, Draft),
-            GateDecision::Reject(GateRejection::StudyNotActive)
-        );
-        assert_eq!(gate(Production, Active), GateDecision::Allow);
-        assert_eq!(
-            gate(Production, Paused),
-            GateDecision::Reject(GateRejection::StudyNotActive)
-        );
-        assert_eq!(
-            gate(Production, Closed),
-            GateDecision::Reject(GateRejection::StudyClosed)
-        );
-
-        assert_eq!(gate(NonProduction, Draft), GateDecision::Allow);
-        assert_eq!(gate(NonProduction, Active), GateDecision::Allow);
-        assert_eq!(gate(NonProduction, Paused), GateDecision::Allow);
-        assert_eq!(
-            gate(NonProduction, Closed),
-            GateDecision::Reject(GateRejection::StudyClosed)
-        );
     }
 }

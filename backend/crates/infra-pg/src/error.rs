@@ -7,9 +7,9 @@ pub enum PgError {
     NotFound,
     #[error("conflict: {0}")]
     Conflict(String),
-    #[error("database error: {0}")]
+    #[error("database error")]
     Database(#[from] sqlx::Error),
-    #[error("migration error: {0}")]
+    #[error("migration error")]
     Migration(#[from] sqlx::migrate::MigrateError),
 }
 
@@ -18,8 +18,8 @@ impl From<PgError> for RepositoryError {
         match e {
             PgError::NotFound => RepositoryError::NotFound,
             PgError::Conflict(msg) => RepositoryError::Conflict(msg),
-            PgError::Database(e) => RepositoryError::Internal(e.to_string()),
-            PgError::Migration(e) => RepositoryError::Internal(e.to_string()),
+            PgError::Database(e) => RepositoryError::storage(e),
+            PgError::Migration(e) => RepositoryError::storage(e),
         }
     }
 }

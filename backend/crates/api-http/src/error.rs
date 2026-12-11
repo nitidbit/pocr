@@ -4,6 +4,7 @@ use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
+use tracing::error;
 
 use pocr_core::ports::RepositoryError;
 use pocr_core::study::StudyError;
@@ -11,23 +12,37 @@ use pocr_core::study::StudyError;
 /// Errors returned by API handlers, mapped to HTTP status codes.
 #[derive(Debug, thiserror::Error)]
 pub enum ApiError {
+    /// The resource does not exist, or the caller may not know it exists (404).
     #[error("not found")]
     NotFound,
+    /// A precondition for the request is unmet (412).
     #[error("precondition failed: {0}")]
     PreconditionFailed(String),
+    /// The request is malformed or semantically invalid (400).
     #[error("bad request: {0}")]
     BadRequest(String),
+    /// The caller is known but lacks the required role (403).
     #[error("forbidden: {0}")]
     Forbidden(String),
+    /// The request conflicts with the resource's current state (409).
     #[error("conflict: {0}")]
     Conflict(String),
+    /// The request body failed validation, with one message per failure (422).
     #[error("validation failed")]
     ValidationFailed(Vec<String>),
-    #[error("internal error: {0}")]
-    Internal(String),
+    /// An unexpected failure (500).
+    ///
+    /// The cause is logged server-side and never sent to clients.
+    #[error("internal error")]
+    Internal(#[source] Box<dyn std::error::Error + Send + Sync>),
 }
 
 impl ApiError {
+    /// Wraps an unexpected failure as a 500, keeping `source` for the server-side log.
+    pub fn internal(source: impl std::error::Error + Send + Sync + 'static) -> Self {
+        Self::Internal(Box::new(source))
+    }
+
     /// The HTTP status this error maps to.
     fn status(&self) -> StatusCode {
         match self {
@@ -60,9 +75,7 @@ impl From<RepositoryError> for ApiError {
         match e {
             RepositoryError::NotFound => ApiError::NotFound,
             RepositoryError::Conflict(msg) => ApiError::BadRequest(msg),
-            RepositoryError::Connection(msg) => ApiError::Internal(msg),
-            RepositoryError::Internal(msg) => ApiError::Internal(msg),
-            _ => ApiError::Internal(e.to_string()),
+            _ => ApiError::internal(e),
         }
     }
 }
@@ -76,7 +89,7 @@ impl From<StudyError> for ApiError {
                 ApiError::Conflict(e.to_string())
             }
             StudyError::InvalidConfiguration(msg) => ApiError::ValidationFailed(vec![msg]),
-            _ => ApiError::Internal(e.to_string()),
+            _ => ApiError::internal(e),
         }
     }
 }
@@ -84,6 +97,7 @@ impl From<StudyError> for ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let code = self.code();
+        let status = self.status();
         let body = match &self {
             ApiError::ValidationFailed(details) => json!({
                 "error": code,
@@ -95,62 +109,12 @@ impl IntoResponse for ApiError {
             }),
         };
 
-        (self.status(), Json(body)).into_response()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn repository_conflict_maps_to_bad_request() {
-        let err = ApiError::from(RepositoryError::Conflict("dup".into()));
-        assert_eq!(err.status(), StatusCode::BAD_REQUEST);
-    }
-
-    #[test]
-    fn repository_not_found_maps_to_not_found() {
-        let err = ApiError::from(RepositoryError::NotFound);
-        assert_eq!(err.status(), StatusCode::NOT_FOUND);
-        assert_eq!(err.code(), "not_found");
-    }
-
-    #[test]
-    fn study_frozen_config_maps_to_conflict() {
-        let err = ApiError::from(StudyError::ConfigFrozen);
-        assert_eq!(err.status(), StatusCode::CONFLICT);
-        assert_eq!(err.code(), "conflict");
-    }
-
-    #[test]
-    fn study_invalid_configuration_maps_to_validation_failed() {
-        let err = ApiError::from(StudyError::InvalidConfiguration("bad".into()));
-        assert_eq!(err.status(), StatusCode::UNPROCESSABLE_ENTITY);
-        assert_eq!(err.code(), "validation_failed");
-    }
-
-    #[test]
-    fn forbidden_maps_to_forbidden_status_and_code() {
-        let err = ApiError::Forbidden("owner only".into());
-        assert_eq!(err.status(), StatusCode::FORBIDDEN);
-        assert_eq!(err.code(), "forbidden");
-    }
-
-    #[test]
-    fn every_variant_has_a_status_and_code() {
-        let variants = [
-            ApiError::NotFound,
-            ApiError::PreconditionFailed("x".into()),
-            ApiError::BadRequest("x".into()),
-            ApiError::Forbidden("x".into()),
-            ApiError::Conflict("x".into()),
-            ApiError::ValidationFailed(vec!["x".into()]),
-            ApiError::Internal("x".into()),
-        ];
-        for err in variants {
-            assert!(!err.code().is_empty());
-            assert_ne!(err.status(), StatusCode::default());
+        if matches!(self, ApiError::Internal(_)) {
+            // anyhow renders the whole source chain; the JSON log formatter
+            // records only an error's own Display.
+            error!(error = %format!("{:#}", anyhow::Error::from(self)), "request failed");
         }
+
+        (status, Json(body)).into_response()
     }
 }

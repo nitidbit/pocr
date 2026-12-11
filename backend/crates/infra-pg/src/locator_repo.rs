@@ -6,11 +6,14 @@ use uuid::Uuid;
 use pocr_core::ports::{LocatorRepository, RepositoryError};
 
 /// PostgreSQL-backed locator → study mapping repository.
+#[derive(Debug)]
 pub struct PgLocatorRepository {
     pool: PgPool,
 }
 
 impl PgLocatorRepository {
+    /// Creates a repository that runs against `pool`.
+    #[must_use]
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
     }
@@ -22,15 +25,15 @@ impl LocatorRepository for PgLocatorRepository {
     async fn save_mapping(&self, locator: u64, study_id: &Uuid) -> Result<(), RepositoryError> {
         let locator = locator_to_i64(locator)?;
         sqlx::query(
-            r#"INSERT INTO locator_mappings (locator, study_id)
+            r"INSERT INTO locator_mappings (locator, study_id)
                VALUES ($1, $2)
-               ON CONFLICT (locator) DO UPDATE SET study_id = EXCLUDED.study_id"#,
+               ON CONFLICT (locator) DO UPDATE SET study_id = EXCLUDED.study_id",
         )
         .bind(locator)
         .bind(study_id)
         .execute(&self.pool)
         .await
-        .map_err(|e| RepositoryError::Internal(e.to_string()))?;
+        .map_err(RepositoryError::storage)?;
         Ok(())
     }
 
@@ -42,17 +45,19 @@ impl LocatorRepository for PgLocatorRepository {
                 .bind(locator)
                 .fetch_optional(&self.pool)
                 .await
-                .map_err(|e| RepositoryError::Internal(e.to_string()))?;
+                .map_err(RepositoryError::storage)?;
         Ok(row.map(|(id,)| id))
     }
 }
 
-/// Convert an Epic locator to the `i64` PostgreSQL column type.
+/// Converts an Epic locator to the `i64` PostgreSQL column type.
 ///
 /// # Errors
 ///
-/// Return [`RepositoryError::Internal`] if `locator` exceeds [`i64::MAX`].
+/// Returns [`RepositoryError::OutOfRange`] if `locator` exceeds [`i64::MAX`].
 fn locator_to_i64(locator: u64) -> Result<i64, RepositoryError> {
-    i64::try_from(locator)
-        .map_err(|_| RepositoryError::Internal(format!("locator {locator} exceeds i64")))
+    i64::try_from(locator).map_err(|source| RepositoryError::OutOfRange {
+        field: "locator",
+        source,
+    })
 }

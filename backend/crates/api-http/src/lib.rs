@@ -1,20 +1,26 @@
 //! HTTP API routes and handlers for the POCR engine.
+//!
+//! [`app`] assembles the full [`Router`] over an [`AppState`]; [`ApiError`]
+//! maps handler failures to JSON error responses.
 
-pub mod balance;
-pub mod cds_hooks;
-pub mod error;
-pub mod extractors;
+mod cds_hooks;
+mod datasets;
+mod error;
+mod extractors;
 mod health;
-pub mod members;
-pub mod randomizations;
-pub mod sharing;
-pub mod smd;
-pub mod studies;
-pub mod system;
+mod me;
+mod members;
+mod randomizations;
+mod sharing;
+mod studies;
+mod system;
 
+use std::fmt;
+use std::path::Path;
 use std::sync::Arc;
 
 use axum::Router;
+use axum::extract::FromRef;
 use axum::http::{HeaderValue, Method, header};
 use axum::routing::{get, post};
 use tower_http::cors::{AllowOrigin, CorsLayer};
@@ -22,39 +28,53 @@ use tower_http::trace::TraceLayer;
 
 use pocr_core::environment::EnvironmentMap;
 use pocr_core::ports::{
-    AuditRepository, BlockCacheRepository, DemographicsRepository, HealthCheckable,
-    LocatorRepository, RandomizationRepository, RandomizationService, StudyCache, StudyRepository,
+    AuditRepository, BlockCacheRepository, HealthCheckable, LocatorRepository,
+    RandomizationRepository, RandomizationService, StudyCache, StudyRepository,
     UserStudyRepository,
 };
 
-use crate::balance::get_balance;
+pub use datasets::{DatasetsState, router as datasets_router};
+pub use error::ApiError;
+
 use crate::randomizations::{count_randomizations, list_randomizations};
 use crate::studies::{create_study, get_study, list_studies};
-pub mod me;
 
 /// Shared application state passed to all handlers.
+///
+/// Cloned per request, so every field is cheap to clone.
+#[derive(Clone)]
 pub struct AppState {
+    /// Persistent study storage.
     pub study_repo: Arc<dyn StudyRepository>,
+    /// Persistent randomization records.
     pub randomization_repo: Arc<dyn RandomizationRepository>,
+    /// Cache of generated permuted blocks.
     pub block_cache: Arc<dyn BlockCacheRepository>,
+    /// Study membership storage.
     pub user_study_repo: Arc<dyn UserStudyRepository>,
+    /// Append-only audit trail of study mutations.
     pub audit_repo: Arc<dyn AuditRepository>,
+    /// Mapping from Epic locator IDs to studies.
     pub locator_repo: Arc<dyn LocatorRepository>,
+    /// Executes randomization requests against a study.
     pub randomization_service: Arc<dyn RandomizationService>,
-    pub demographics_repo: Arc<dyn DemographicsRepository>,
+    /// Cache of study bodies and locator mappings.
     pub study_cache: Arc<dyn StudyCache>,
     /// Maps CDS Hooks `fhirServer` URL prefixes to deployment environments.
-    /// Resolution fails closed on unknown/missing URLs.
-    pub environment_map: EnvironmentMap,
+    ///
+    /// Resolution fails closed on unknown or missing URLs.
+    pub environment_map: Arc<EnvironmentMap>,
     /// PostgreSQL connectivity probe for health checks.
     pub pg_health: Arc<dyn HealthCheckable>,
     /// Redis connectivity probe for health checks.
     pub redis_health: Arc<dyn HealthCheckable>,
     /// JWT secret for study sharing tokens.
-    pub jwt_secret: String,
-    /// Path to TLS certificate PEM file (optional).
-    pub cert_path: Option<String>,
-    /// Server start time for uptime calculation.
+    pub jwt_secret: Arc<str>,
+    /// Path to the TLS certificate PEM file, if one is configured.
+    pub cert_path: Option<Arc<Path>>,
+    /// Dependencies of the dataset routes.
+    pub datasets: datasets::DatasetsState,
+    /// Server start time, used to report uptime.
     pub started_at: std::time::Instant,
     /// Deployment options for the CDS Hooks routes.
     pub cds: CdsSettings,
@@ -135,8 +155,20 @@ impl CorsOrigins {
     }
 }
 
-/// Build the full application router with shared state.
-pub fn app(state: Arc<AppState>) -> Router {
+impl fmt::Debug for AppState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AppState").finish_non_exhaustive()
+    }
+}
+
+impl FromRef<AppState> for datasets::DatasetsState {
+    fn from_ref(input: &AppState) -> Self {
+        input.datasets.clone()
+    }
+}
+
+/// Builds the full application router with shared state.
+pub fn app(state: AppState) -> Router {
     let cds_cors = state.cds.cors_origins.layer();
 
     let api_v1 = Router::new()
@@ -179,8 +211,8 @@ pub fn app(state: Arc<AppState>) -> Router {
             "/studies/{study_id}/randomizations/counts",
             get(count_randomizations),
         )
-        .route("/studies/{study_id}/balance", get(get_balance))
-        .route("/system/status", get(system::get_system_status));
+        .route("/system/status", get(system::get_system_status))
+        .merge(datasets::router());
 
     let mut cds = Router::new()
         .route("/cds-services", get(cds_hooks::discover_services))

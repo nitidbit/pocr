@@ -1,7 +1,5 @@
 //! Study CRUD HTTP handlers.
 
-use std::sync::Arc;
-
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -20,7 +18,7 @@ use crate::AppState;
 use crate::error::ApiError;
 use crate::extractors::AuthUser;
 
-/// Append an audit event for a study mutation, best-effort.
+/// Appends an audit event for a study mutation, best-effort.
 ///
 /// A failed audit write is logged at WARN and swallowed so a transient audit
 /// store outage never fails an otherwise-successful mutation. `event_type`
@@ -38,7 +36,7 @@ pub(crate) async fn record_audit(
         warn!(
             study_id = %study_id,
             event_type,
-            error = %error,
+            error = %format!("{:#}", anyhow::Error::from(error)),
             "audit event append failed"
         );
     }
@@ -48,29 +46,43 @@ pub(crate) async fn record_audit(
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateStudyRequest {
+    /// Display name; non-blank and at most 200 characters.
     pub name: String,
+    /// Free-text description.
     pub description: String,
+    /// Allocation algorithm.
     pub strategy: RandomizationStrategy,
+    /// Treatment arms; at least two.
     pub arms: Vec<CreateArmRequest>,
+    /// Identifiers extracted from incoming requests to key a randomization.
     #[serde(default)]
     pub keys: Vec<KeyVariant>,
+    /// Stratification factors.
     #[serde(default)]
     pub strata: Vec<CreateStratumRequest>,
+    /// Fixed block size; a multiple of the arm ratio sum. Chosen randomly when absent.
     pub block_size: Option<u32>,
 }
 
+/// One arm of a study being created.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateArmRequest {
+    /// Display name; must be non-blank.
     pub name: String,
+    /// Relative allocation weight; must be positive.
     pub ratio: u32,
 }
 
+/// One stratification factor of a study being created.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateStratumRequest {
+    /// Human-readable label.
     pub name: String,
+    /// FHIR resource type to look up in the request context (e.g. `"Patient"`).
     pub context: String,
+    /// JSON pointer path within the resource (e.g. `"/gender"`).
     pub path: String,
 }
 
@@ -81,7 +93,9 @@ pub struct CreateStratumRequest {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateStudyRequest {
+    /// New name; unchanged when absent.
     pub name: Option<String>,
+    /// New description; unchanged when absent.
     pub description: Option<String>,
 }
 
@@ -89,21 +103,22 @@ pub struct UpdateStudyRequest {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TransitionStudyRequest {
+    /// Status to move the study to.
     pub status: StudyStatus,
 }
 
-/// List all studies for the current user.
+/// Lists all studies for the current user.
 pub async fn list_studies(
-    State(state): State<Arc<AppState>>,
+    State(state): State<AppState>,
     user: AuthUser,
 ) -> Result<impl IntoResponse, ApiError> {
     let studies = state.study_repo.list_for_user(user.id()).await?;
     Ok(Json(studies))
 }
 
-/// Get a single study by ID.
+/// Gets a single study by ID.
 pub async fn get_study(
-    State(state): State<Arc<AppState>>,
+    State(state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse, ApiError> {
     let study = state
@@ -114,16 +129,16 @@ pub async fn get_study(
     Ok(Json(study))
 }
 
-/// List a study's audit history, newest-first.
+/// Lists a study's audit history, newest-first.
 pub async fn list_audit(
-    State(state): State<Arc<AppState>>,
+    State(state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse, ApiError> {
     let events = state.audit_repo.list_by_study(&id).await?;
     Ok(Json(events))
 }
 
-/// Validate a create study request, returning a list of errors.
+/// Validates a create study request, returning a list of errors.
 fn validate_create_request(req: &CreateStudyRequest) -> Vec<String> {
     let mut errors = Vec::new();
 
@@ -158,7 +173,7 @@ fn validate_create_request(req: &CreateStudyRequest) -> Vec<String> {
     errors
 }
 
-/// Validate a batch of arm-ratio updates against a study's current config.
+/// Validates a batch of arm-ratio updates against a study's current config.
 ///
 /// Returns the collected human-readable errors; an empty vec means the update
 /// is valid. The updates are applied to a copy of the current ratios so that
@@ -211,9 +226,9 @@ fn validate_ratio_updates(config: &RandomizationConfig, updates: &[ArmRatioUpdat
     errors
 }
 
-/// Create a new study.
+/// Creates a new study.
 pub async fn create_study(
-    State(state): State<Arc<AppState>>,
+    State(state): State<AppState>,
     user: AuthUser,
     Json(req): Json<CreateStudyRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
@@ -271,9 +286,9 @@ pub async fn create_study(
     Ok((StatusCode::CREATED, Json(saved)))
 }
 
-/// Update an existing study.
+/// Updates an existing study.
 pub async fn update_study(
-    State(state): State<Arc<AppState>>,
+    State(state): State<AppState>,
     user: AuthUser,
     Path(id): Path<Uuid>,
     Json(req): Json<UpdateStudyRequest>,
@@ -317,13 +332,13 @@ pub async fn update_study(
     Ok(Json(saved))
 }
 
-/// Transition a study to a new lifecycle status.
+/// Transitions a study to a new lifecycle status.
 ///
 /// Enforces the study state machine (`Study::transition_to`): illegal
 /// transitions and go-live with an invalid config are rejected. Going live
 /// (`Draft → Active`) freezes the allocation configuration.
 pub async fn transition_study(
-    State(state): State<Arc<AppState>>,
+    State(state): State<AppState>,
     user: AuthUser,
     Path(id): Path<Uuid>,
     Json(req): Json<TransitionStudyRequest>,
@@ -361,12 +376,12 @@ pub async fn transition_study(
     Ok(Json(saved))
 }
 
-/// Delete all non-production randomizations and cached blocks for a study.
+/// Deletes all non-production randomizations and cached blocks for a study.
 ///
 /// Resets test data so a fresh non-production run starts from a clean
 /// sequence. Production state is never touched.
 pub async fn purge_nonproduction(
-    State(state): State<Arc<AppState>>,
+    State(state): State<AppState>,
     user: AuthUser,
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse, ApiError> {
@@ -404,9 +419,9 @@ pub async fn purge_nonproduction(
     })))
 }
 
-/// Delete a study.
+/// Deletes a study.
 pub async fn delete_study(
-    State(state): State<Arc<AppState>>,
+    State(state): State<AppState>,
     user: AuthUser,
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse, ApiError> {
@@ -438,12 +453,13 @@ pub async fn delete_study(
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetLocatorRequest {
+    /// Epic locator ID the arm is bound to.
     pub locator: u64,
 }
 
-/// Set the Epic locator ID for a specific arm in a study.
+/// Sets the Epic locator ID for a specific arm in a study.
 pub async fn set_arm_locator(
-    State(state): State<Arc<AppState>>,
+    State(state): State<AppState>,
     user: AuthUser,
     Path((id, arm_id)): Path<(Uuid, Uuid)>,
     Json(req): Json<SetLocatorRequest>,
@@ -494,7 +510,9 @@ pub async fn set_arm_locator(
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ArmRatioUpdate {
+    /// Arm whose ratio changes.
     pub arm_id: Uuid,
+    /// New relative allocation weight.
     pub ratio: u32,
 }
 
@@ -502,10 +520,11 @@ pub struct ArmRatioUpdate {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateRatiosRequest {
+    /// Ratio changes, at most one per arm.
     pub arms: Vec<ArmRatioUpdate>,
 }
 
-/// Update the allocation ratios of one or more arms in a study.
+/// Updates the allocation ratios of one or more arms in a study.
 ///
 /// Ratios are editable in both draft and active studies. The change takes
 /// effect only for permuted blocks generated *after* it is saved: block
@@ -524,12 +543,12 @@ pub struct UpdateRatiosRequest {
 ///
 /// # Errors
 ///
-/// Return [`ApiError::NotFound`] if the study does not exist.
-/// Return [`ApiError::ValidationFailed`] if the updates are invalid
-/// (see [`validate_ratio_updates`]).
-/// Return [`ApiError::Internal`] if the audit event or study cannot be saved.
+/// Returns [`ApiError::NotFound`] if the study does not exist.
+/// Returns [`ApiError::ValidationFailed`] if the updates are invalid
+/// (see `validate_ratio_updates`).
+/// Returns [`ApiError::Internal`] if the audit event or study cannot be saved.
 pub async fn update_ratios(
-    State(state): State<Arc<AppState>>,
+    State(state): State<AppState>,
     user: AuthUser,
     Path(id): Path<Uuid>,
     Json(req): Json<UpdateRatiosRequest>,
@@ -625,7 +644,7 @@ mod tests {
     impl AuditRepository for RecordingAuditRepo {
         async fn append(&self, event: &AuditEvent) -> Result<(), RepositoryError> {
             if self.fail {
-                return Err(RepositoryError::Internal("boom".into()));
+                return Err(RepositoryError::storage(std::io::Error::other("boom")));
             }
             self.appended.lock().unwrap().push(event.clone());
             Ok(())
@@ -710,7 +729,10 @@ mod tests {
             },
         ];
 
-        assert!(validate_ratio_updates(&config, &updates).is_empty());
+        assert_eq!(
+            validate_ratio_updates(&config, &updates),
+            Vec::<String>::new()
+        );
     }
 
     #[test]
@@ -721,7 +743,10 @@ mod tests {
             ratio: 0,
         }];
 
-        assert!(validate_ratio_updates(&config, &updates).is_empty());
+        assert_eq!(
+            validate_ratio_updates(&config, &updates),
+            Vec::<String>::new()
+        );
     }
 
     #[test]
@@ -730,22 +755,21 @@ mod tests {
 
         let errors = validate_ratio_updates(&config, &[]);
 
-        assert_eq!(errors.len(), 1);
-        assert!(errors[0].contains("at least one arm ratio"));
+        assert_eq!(errors, ["at least one arm ratio is required"]);
     }
 
     #[test]
     fn validate_ratio_updates_rejects_unknown_arm() {
         let config = config(vec![arm(1), arm(1)], None);
+        let unknown = Uuid::now_v7();
         let updates = vec![ArmRatioUpdate {
-            arm_id: Uuid::now_v7(),
+            arm_id: unknown,
             ratio: 2,
         }];
 
         let errors = validate_ratio_updates(&config, &updates);
 
-        assert_eq!(errors.len(), 1);
-        assert!(errors[0].starts_with("unknown arm"));
+        assert_eq!(errors, [format!("unknown arm {unknown}")]);
     }
 
     #[test]
@@ -764,8 +788,7 @@ mod tests {
 
         let errors = validate_ratio_updates(&config, &updates);
 
-        assert_eq!(errors.len(), 1);
-        assert!(errors[0].starts_with("duplicate arm"));
+        assert_eq!(errors, [format!("duplicate arm {}", config.arms[0].id)]);
     }
 
     #[test]
@@ -784,8 +807,7 @@ mod tests {
 
         let errors = validate_ratio_updates(&config, &updates);
 
-        assert_eq!(errors.len(), 1);
-        assert!(errors[0].contains("positive ratio"));
+        assert_eq!(errors, ["at least one arm must have a positive ratio"]);
     }
 
     #[test]
@@ -798,8 +820,10 @@ mod tests {
 
         let errors = validate_ratio_updates(&config, &updates);
 
-        assert_eq!(errors.len(), 1);
-        assert!(errors[0].contains("block_size"));
+        assert_eq!(
+            errors,
+            ["block_size (6) must be a multiple of the sum of arm ratios (4)"]
+        );
     }
 
     #[test]
@@ -810,6 +834,9 @@ mod tests {
             ratio: 2,
         }];
 
-        assert!(validate_ratio_updates(&config, &updates).is_empty());
+        assert_eq!(
+            validate_ratio_updates(&config, &updates),
+            Vec::<String>::new()
+        );
     }
 }

@@ -29,27 +29,31 @@ The main endpoint, `POST /cds-services/randomization`, identifies the study from
 
 ### 2. Recorded identifiers
 
-**Where:** `extract_epic_ids` in `core/src/random/request.rs`; columns `epic_patient_id`, `epic_csn`, `epic_user_id` on `randomizations` (`infra-pg/migrations/20250101000005_add_epic_ids_to_randomizations.sql`, `infra-pg/src/randomization_repo.rs`).
+**Where:** `extract_context` and `extract_epic_ids` in `core/src/random/request.rs`; table `randomization_context`, one row per identifier (`infra-pg/migrations/20261102000001_create_randomization_context.sql`, `infra-pg/src/randomization_repo.rs`). The API returns them as each randomization's `context` map.
 
-Apart from these columns, a randomization record stores the subject only as a hash (`unit_hash`). The three readable identifiers are pulled from the prefetched resources using Epic conventions:
+Apart from this context, a randomization record stores the subject only as a hash (`unit_hash`). Four keys are EHR-neutral and come straight from the CDS Hooks request: `fhir_patient_id`, `fhir_encounter_id`, `fhir_user_reference`, and `fhir_server`. Three more are pulled from the prefetched resources using Epic conventions:
 
-| Column            | Source                                                                       |
+| Context key       | Source                                                                       |
 | ----------------- | ---------------------------------------------------------------------------- |
 | `epic_patient_id` | Patient identifier whose `type.text` is `EXTERNAL`                           |
 | `epic_csn`        | Encounter identifier whose `system` ends in `.7.3.698084.8` (Epic CSN OID)   |
 | `epic_user_id`    | Practitioner (`user`) identifier whose `type.text` is `EXTERNAL`             |
 
-Extraction is best-effort: a missing match stores `NULL` with no error or log.
+Extraction is best-effort: a missing match stores no row for that key, with no error or log.
 
-**On a non-Epic EHR:** randomization succeeds, but all three columns are `NULL`. Assignment records cannot be tied back to a patient, encounter, or clinician, and the balance report (which joins on `epic_patient_id`) is empty.
+The old `epic_*` columns on `randomizations` still exist but are no longer written or read. Rows created before the context table existed are not copied into it, so their identifiers do not appear in the API or console.
 
-### 3. Balance demographics (Caboodle sync)
+**On a non-Epic EHR:** randomization succeeds and the `fhir_*` keys are recorded, so an assignment can be tied back to a patient, encounter, and clinician by FHIR ID. The three `epic_*` keys are absent, and the shipped Demographics dataset (which looks encounters up by Epic CSN) has nothing to match.
 
-**Where:** `infra-caboodle/` and `apps/sync/`.
+### 3. Datasets and balance demographics (Caboodle sync)
 
-Demographics for the balance report come from an offline sync that queries Epic's Caboodle data warehouse over MS-SQL, including a hard-coded Epic flowsheet row for BMI. The storage side (`DemographicsRepository` in `core/src/ports.rs`, `infra-pg/src/demographics.rs`) is EHR-neutral.
+**Where:** `infra-caboodle/`, `infra-datasets/`, `apps/sync/`, and the catalog in `backend/datasets/` ([README](../backend/datasets/README.md)).
 
-**On a non-Epic EHR:** no demographics source exists, so the balance report has no data. (Many Epic sites will not run the sync either; it is optional.)
+A dataset is a named stored procedure in Epic's Caboodle data warehouse. The offline `pocr-sync` job calls it over MS-SQL with the study's randomizations and their context, and stores the result as a snapshot in Postgres. A report summarizes a snapshot by arm. Demographic balance is the first shipped dataset (`demographics`, procedure `[pocr].[EncounterBalance]`, which each site's database owner must deploy). The catalog format, snapshot storage, reports, and CSV download are EHR-neutral; the only source type is `caboodle`.
+
+Datasets are optional. With `DATASETS_DIR` unset, as in the `deploy/` install, the engine serves an empty catalog and the Datasets tab has nothing to attach.
+
+**On a non-Epic EHR:** no dataset source exists, so there are no dataset reports. (Many Epic sites will not run the sync either.)
 
 ### 4. Request authentication (not yet built)
 
@@ -77,16 +81,15 @@ In suggested order. Items 2 and 3 also fix problems for Epic sites (silent `NULL
    - Keep `POST /cds-services/randomization` as the Epic option.
 
 2. **Make identifier extraction configurable.**
-   - Rename the `epic_*` columns to generic patient, encounter, and user identifier columns (migration, repository, API response, balance join).
+   - Done in part: identifiers now live in a generic key/value context, and the FHIR IDs are always recorded. The Epic-specific keys and extraction rules remain.
    - Replace the hard-coded rules with a per-install identifier profile: for each of patient, encounter, and user, match an identifier by `system` (exact or suffix) or `type.text`. Ship the current rules as the Epic profile and default.
-   - Fall back to the FHIR resource IDs from the CDS Hooks `context` when no identifier matches.
    - Log a warning when a configured identifier is missing.
 
 3. **Build S2 as generic CDS Hooks JWT verification.** Configure a list of trusted issuers, each with its JWKS URL (or allowed `jku` prefix) and expected audience. Epic is one entry. Keep `CDS_ALLOW_FROM` as defense in depth.
 
 4. **Give balance demographics a non-Epic source.** Either:
    - **Capture at randomization time:** store the balance fields (birth date, sex, and so on) from the prefetched Patient resource. Works on any EHR with no extra system, but puts more PHI in POCR's database.
-   - **Add another sync source** behind `DemographicsRepository`, such as a FHIR bulk export or a site's own warehouse.
+   - **Add another dataset `source`** beside `caboodle`, such as a FHIR bulk export or a site's own warehouse.
 
    Caboodle then becomes one optional source.
 

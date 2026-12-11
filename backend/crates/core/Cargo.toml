@@ -2,6 +2,7 @@
 name = "pocr-core"
 version = "0.1.0"
 edition = "2024"
+publish = false
 
 [dependencies]
 async-trait.workspace = true
@@ -11,6 +12,8 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
+sha2.workspace = true
+derive_more.workspace = true
 
 [lints]
 workspace = true

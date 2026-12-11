@@ -89,7 +89,7 @@ Everything open here — the wizard's silently dropped fields, post-creation con
 
 ### 2. Enhanced monitoring and analytics — fully local
 
-CSV export, alerting logic, and true real-time (SSE/WebSocket or aggressive refetch) are all local. Demographic balance needs `patient_demographics` rows — seed them synthetically, or via the mini-Caboodle sync from #3. Alert *delivery* endpoints (who gets paged/emailed) are a UCSF decision eventually, but the mechanism is buildable now against a local SMTP catcher (e.g. Mailpit).
+CSV export, alerting logic, and true real-time (SSE/WebSocket or aggressive refetch) are all local. Demographic balance is now a dataset report: it needs dataset snapshot rows — seed them synthetically, or run `pocr-sync` against a mini-Caboodle with the `[pocr].[EncounterBalance]` procedure (#3). The frontend also has a mocked demo (`just fe-demo`). Alert *delivery* endpoints (who gets paged/emailed) are a UCSF decision eventually, but the mechanism is buildable now against a local SMTP catcher (e.g. Mailpit).
 
 **Effort: 11** — real-time monitor updates (**3**) · alerting (**8**: rule definitions, evaluation, and the first delivery channel — this is the canonical home for notification infrastructure, which #15 reuses). CSV export is pointed under #16.
 
@@ -170,9 +170,9 @@ Converting `MissingField` bare 500s into friendly cards, surfacing warnings when
 
 ### 16. Reporting UI and parity tools — fully local
 
-CSV export and the Reports page sit on top of the existing, well-tested balance endpoints; seed data synthetically. One conversation (not access) for UCSF: confirm the small-cell suppression policy (currently counts < 5 redacted) matches their reporting requirements.
+CSV export of assignments and the Reports page are still to build. Balance reporting now comes from dataset reports (`GET /studies/{id}/dataset-reports`), and attached datasets already download as CSV; seed data synthetically. One conversation (not access) for UCSF: confirm the small-cell suppression policy (currently counts < 5 redacted) matches their reporting requirements.
 
-**Effort: 6** — CSV export, canonical home for the story #2 references (**3**: endpoint + frontend download, plus deciding what suppression rules apply to exports) · Reports page v1 over existing balance/randomization endpoints (**3**).
+**Effort: 6** — CSV export, canonical home for the story #2 references (**3**: endpoint + frontend download, plus deciding what suppression rules apply to exports) · Reports page v1 over existing dataset-report/randomization endpoints (**3**).
 
 ### 17. Flowsheet stratification — buildable on synthetic Observations
 

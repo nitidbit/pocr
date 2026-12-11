@@ -1,6 +1,6 @@
 //! Randomization history HTTP handlers.
 
-use std::sync::Arc;
+use std::collections::BTreeMap;
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
@@ -15,11 +15,14 @@ use pocr_core::random::{Arm, Randomization, Strata, Unit};
 use crate::AppState;
 use crate::error::ApiError;
 
+/// Query parameters for paginated, environment-scoped reads.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PaginationParams {
+    /// Maximum records per page. Defaults to 50.
     #[serde(default = "default_limit")]
     pub limit: u32,
+    /// Records to skip. Defaults to 0.
     #[serde(default)]
     pub offset: u32,
     /// Which environment's records to list. Defaults to production.
@@ -31,32 +34,27 @@ fn default_limit() -> u32 {
     50
 }
 
-/// camelCase HTTP view of a [`Randomization`].
-///
-/// The core [`Randomization`] serializes its fields as snake_case
-/// (`study_id`, `issued_at`), but the frontend consumes camelCase. Rather than
-/// change the shared core wire format — which the PostgreSQL repository and
-/// gRPC layer also round-trip — this DTO is local to the HTTP layer and only
-/// remaps the top-level field names. `unit`, `strata`, and `arm` delegate to
-/// their existing serde impls, which already emit the shapes the frontend
-/// expects.
+/// HTTP view of a [`Randomization`] with `camelCase` top-level field names.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RandomizationResponse {
+    /// Randomization ID.
     pub id: Uuid,
+    /// Study the record belongs to.
     pub study_id: Uuid,
+    /// Environment the record was issued in.
     pub environment: Environment,
+    /// Stratification values; omitted when the study is unstratified.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub strata: Option<Strata>,
+    /// Randomized unit.
     pub unit: Unit,
+    /// Assigned arm.
     pub arm: Arm,
+    /// When the assignment was issued.
     pub issued_at: chrono::DateTime<chrono::Utc>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub epic_patient_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub epic_csn: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub epic_user_id: Option<String>,
+    /// Request context captured with the assignment.
+    pub context: BTreeMap<String, serde_json::Value>,
 }
 
 impl From<Randomization> for RandomizationResponse {
@@ -69,19 +67,17 @@ impl From<Randomization> for RandomizationResponse {
             unit: r.unit,
             arm: r.arm,
             issued_at: r.issued_at,
-            epic_patient_id: r.epic_patient_id,
-            epic_csn: r.epic_csn,
-            epic_user_id: r.epic_user_id,
+            context: r.context,
         }
     }
 }
 
-/// List randomizations for a study within one environment, with pagination.
+/// Lists randomizations for a study within one environment, with pagination.
 ///
 /// Defaults to production records; pass `?environment=nonproduction` to view
 /// test data.
 pub async fn list_randomizations(
-    State(state): State<Arc<AppState>>,
+    State(state): State<AppState>,
     Path(study_id): Path<Uuid>,
     Query(params): Query<PaginationParams>,
 ) -> Result<impl IntoResponse, ApiError> {
@@ -94,7 +90,7 @@ pub async fn list_randomizations(
     Ok(Json(response))
 }
 
-/// Query params for environment-scoped reads that don't paginate.
+/// Query parameters for environment-scoped reads that don't paginate.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EnvironmentParams {
@@ -103,12 +99,13 @@ pub struct EnvironmentParams {
     pub environment: Option<Environment>,
 }
 
-/// Per-arm tally plus the study-wide total, both spanning every record in the
-/// environment (not just a paginated page).
+/// Number of randomizations issued to one arm.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ArmCountResponse {
+    /// Arm the count belongs to.
     pub arm_id: Uuid,
+    /// Randomizations issued to the arm.
     pub count: u64,
 }
 
@@ -121,10 +118,14 @@ impl From<ArmTally> for ArmCountResponse {
     }
 }
 
+/// Per-arm tallies plus the study-wide total, both spanning every record in
+/// the environment (not just a paginated page).
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RandomizationCountsResponse {
+    /// Randomizations across all arms.
     pub total: u64,
+    /// Tally for each arm.
     pub arms: Vec<ArmCountResponse>,
 }
 
@@ -133,7 +134,7 @@ pub struct RandomizationCountsResponse {
 /// Aggregated in the store so the monitor view's balance summary and total
 /// reflect every record, independent of the paginated list endpoint.
 pub async fn count_randomizations(
-    State(state): State<Arc<AppState>>,
+    State(state): State<AppState>,
     Path(study_id): Path<Uuid>,
     Query(params): Query<EnvironmentParams>,
 ) -> Result<impl IntoResponse, ApiError> {
@@ -150,12 +151,25 @@ pub async fn count_randomizations(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pocr_core::random::{Arm, SimpleUnit, Unit};
+    use pocr_core::random::SimpleUnit;
 
     fn make_randomization() -> Randomization {
         let arm = Arm::new("Treatment A", 1);
         let unit = Unit::Simple(SimpleUnit::PatientId("P-001".to_string()));
         Randomization::simple(&Uuid::now_v7(), Environment::Production, &unit, &arm)
+    }
+
+    #[test]
+    fn response_exposes_identifiers_only_in_context() {
+        let mut record = make_randomization();
+        record.context.insert("epic_csn".into(), "000123".into());
+        record
+            .context
+            .insert("fhir_encounter_id".into(), "enc".into());
+        let value = serde_json::to_value(RandomizationResponse::from(record)).unwrap();
+        assert!(value.get("epicCsn").is_none());
+        assert_eq!(value["context"]["epic_csn"], "000123");
+        assert_eq!(value["context"]["fhir_encounter_id"], "enc");
     }
 
     #[test]
@@ -184,7 +198,7 @@ mod tests {
         let issued_at = value["issuedAt"].as_str().unwrap();
         // A valid RFC3339 timestamp is what `new Date(...)` needs to avoid
         // "Invalid Date" on the frontend.
-        assert!(chrono::DateTime::parse_from_rfc3339(issued_at).is_ok());
+        chrono::DateTime::parse_from_rfc3339(issued_at).expect("RFC 3339 timestamp");
     }
 
     #[test]

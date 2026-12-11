@@ -1,6 +1,6 @@
 # Installing and Running POCR
 
-_Last updated: 2026-11-02_
+_Last updated: 2026-12-11_
 
 This guide is for the server admin installing POCR at a site. Connecting Epic is covered in [epic-integration.md](epic-integration.md), and setting up studies in [study-setup.md](study-setup.md). [overview.md](overview.md) gives the wider picture.
 
@@ -35,6 +35,8 @@ One Linux host running six Docker containers, with only nginx exposed on port 44
 | **redis**    | Cache, plus the in-progress permuted block for each study and stratum.                                 |
 
 POCR never calls Epic: each request carries everything POCR needs. It needs no Epic credentials and no outbound access to Epic.
+
+This install does not include **datasets** (optional per-study reports, such as demographic balance, pulled from Epic's Caboodle warehouse by a separate sync job). The console's **Datasets** tab is present but has nothing to attach. Datasets currently need the source-checkout setup described in [DEPLOYMENT.md](DEPLOYMENT.md) section 4.
 
 You install from a **release bundle**: `compose.yaml`, `.env.example`, and three scripts, `pocr-init`, `pocr-backup`, and `pocr-upgrade`. The built and signed images are pulled from GitHub.
 
@@ -292,6 +294,8 @@ sudo ./pocr-upgrade 1.2.0
 ```
 
 It downloads and checks the new bundle, backs up the database, replaces `compose.yaml`, the scripts, and `.env.example`, sets `POCR_VERSION` in `.env`, runs `pocr-init`, and restarts. It lists any settings the new `.env.example` has that your `.env` lacks. Your `.env`, `secrets/`, `certs/`, and `backups/` are not touched. Schema migrations run when the new engine starts.
+
+The first release with the `randomization_context` table changes how identifiers are stored: the randomizations API returns them in a `context` map in place of `epicPatientId`, `epicCsn`, and `epicUserId`, and assignments made before the upgrade show an empty `context`. The old values remain in the database (`randomizations.epic_*` columns). The same release drops the unused `patient_demographics` table.
 
 To roll back, set `POCR_VERSION` back in `.env` and run `docker compose up -d`. If the new version migrated the schema, restore the pre-upgrade dump as well.
 

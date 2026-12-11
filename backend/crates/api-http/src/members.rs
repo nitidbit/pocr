@@ -4,8 +4,6 @@
 //! is owner-only; any member may view the roster. This is distinct from the
 //! cross-instance JWT federation flow in [`crate::sharing`].
 
-use std::sync::Arc;
-
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -14,42 +12,14 @@ use serde::Deserialize;
 use tracing::info;
 use uuid::Uuid;
 
-use pocr_core::ports::StudyMember;
+use pocr_core::ports::{StudyMember, UserStudyRepository};
+use pocr_core::role::Role;
 
 use crate::AppState;
 use crate::error::ApiError;
 use crate::extractors::{AuthUser, normalize_email};
 
-/// A study access role, ordered so that `Owner >= Member`.
-///
-/// Declaration order defines the ordering: [`Role::Member`] is the lower
-/// privilege, [`Role::Owner`] the higher.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Role {
-    Member,
-    Owner,
-}
-
-impl Role {
-    /// The wire/database string form of the role.
-    fn as_str(self) -> &'static str {
-        match self {
-            Role::Member => "member",
-            Role::Owner => "owner",
-        }
-    }
-}
-
-/// Parse a role string, returning `None` for any unrecognized value.
-fn parse_role(raw: &str) -> Option<Role> {
-    match raw {
-        "member" => Some(Role::Member),
-        "owner" => Some(Role::Owner),
-        _ => None,
-    }
-}
-
-/// Validate a normalized email address. Requires a non-empty value containing
+/// Validates a normalized email address. Requires a non-empty value containing
 /// an `@`.
 fn validate_email(email: &str) -> Result<(), ApiError> {
     if email.is_empty() {
@@ -61,7 +31,7 @@ fn validate_email(email: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// Decide whether a caller holding `current` role may perform an operation
+/// Decides whether a caller holding `current` role may perform an operation
 /// requiring at least `min_role`.
 ///
 /// A caller with no membership yields [`ApiError::NotFound`] — this hides the
@@ -77,7 +47,7 @@ fn decide_access(current: Option<Role>, min_role: Role) -> Result<(), ApiError> 
     }
 }
 
-/// Determine whether removing or demoting `target_email` would leave the study
+/// Determines whether removing or demoting `target_email` would leave the study
 /// with no owner.
 ///
 /// Returns `true` only when `target_email` is currently the sole owner. Email
@@ -87,27 +57,41 @@ fn would_orphan(members: &[StudyMember], target_email: &str) -> bool {
     owners.len() == 1 && owners[0].user_id == target_email
 }
 
-/// Fetch the caller's role and authorize against `min_role`.
+/// Fetches the caller's role in a study.
+///
+/// A caller with no membership, or a stored role this build does not
+/// recognize, yields [`ApiError::NotFound`] so inaccessible studies stay hidden.
+pub(crate) async fn caller_role(
+    members: &dyn UserStudyRepository,
+    study_id: &Uuid,
+    user: &AuthUser,
+) -> Result<Role, ApiError> {
+    members
+        .get_role(user.id(), study_id)
+        .await?
+        .as_deref()
+        .and_then(Role::parse)
+        .ok_or(ApiError::NotFound)
+}
+
+/// Fetches the caller's role and authorizes against `min_role`.
 async fn require_role(
     state: &AppState,
     study_id: &Uuid,
     user: &AuthUser,
     min_role: Role,
 ) -> Result<(), ApiError> {
-    let current = state
-        .user_study_repo
-        .get_role(user.id(), study_id)
-        .await?
-        .as_deref()
-        .and_then(parse_role);
-    decide_access(current, min_role)
+    let role = caller_role(state.user_study_repo.as_ref(), study_id, user).await?;
+    decide_access(Some(role), min_role)
 }
 
 /// Request body for adding a member or changing their role.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AddMemberRequest {
+    /// Email of the member; normalized before use.
     pub email: String,
+    /// Role to grant: `member` or `owner`.
     pub role: String,
 }
 
@@ -115,10 +99,11 @@ pub struct AddMemberRequest {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateRoleRequest {
+    /// Role to assign: `member` or `owner`.
     pub role: String,
 }
 
-/// Look up a single member of a study by normalized email after a write.
+/// Looks up a single member of a study by normalized email after a write.
 async fn find_member(
     state: &AppState,
     study_id: &Uuid,
@@ -133,11 +118,11 @@ async fn find_member(
         .ok_or(ApiError::NotFound)
 }
 
-/// `GET /studies/{id}/members` — list every member of a study.
+/// `GET /studies/{id}/members` — lists every member of a study.
 ///
 /// Any member may view the roster.
 pub async fn list(
-    State(state): State<Arc<AppState>>,
+    State(state): State<AppState>,
     user: AuthUser,
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse, ApiError> {
@@ -146,13 +131,13 @@ pub async fn list(
     Ok(Json(members))
 }
 
-/// `POST /studies/{id}/members` — add a member or upsert their role.
+/// `POST /studies/{id}/members` — adds a member or upserts their role.
 ///
 /// Owner-only. Adding an email that already has access updates the role.
 /// Demoting the study's last owner to `member` is rejected with `409`.
 /// Returns `201` with the resulting member.
 pub async fn add(
-    State(state): State<Arc<AppState>>,
+    State(state): State<AppState>,
     user: AuthUser,
     Path(id): Path<Uuid>,
     Json(req): Json<AddMemberRequest>,
@@ -161,7 +146,7 @@ pub async fn add(
 
     let email = normalize_email(&req.email);
     validate_email(&email)?;
-    let role = parse_role(&req.role)
+    let role = Role::parse(&req.role)
         .ok_or_else(|| ApiError::BadRequest(format!("invalid role: {}", req.role)))?;
 
     if role == Role::Member {
@@ -190,12 +175,12 @@ pub async fn add(
     Ok((StatusCode::CREATED, Json(member)))
 }
 
-/// `PUT /studies/{id}/members/{email}` — change an existing member's role.
+/// `PUT /studies/{id}/members/{email}` — changes an existing member's role.
 ///
 /// Owner-only. Demoting the study's last owner to `member` is rejected with
 /// `409`. Returns `200` with the updated member.
 pub async fn update_role(
-    State(state): State<Arc<AppState>>,
+    State(state): State<AppState>,
     user: AuthUser,
     Path((id, email)): Path<(Uuid, String)>,
     Json(req): Json<UpdateRoleRequest>,
@@ -204,7 +189,7 @@ pub async fn update_role(
 
     let email = normalize_email(&email);
     validate_email(&email)?;
-    let role = parse_role(&req.role)
+    let role = Role::parse(&req.role)
         .ok_or_else(|| ApiError::BadRequest(format!("invalid role: {}", req.role)))?;
 
     if role == Role::Member {
@@ -233,12 +218,12 @@ pub async fn update_role(
     Ok((StatusCode::OK, Json(member)))
 }
 
-/// `DELETE /studies/{id}/members/{email}` — revoke a member's access.
+/// `DELETE /studies/{id}/members/{email}` — revokes a member's access.
 ///
 /// Owner-only. Removing the study's last owner is rejected with `409`.
 /// Returns `204`.
 pub async fn remove(
-    State(state): State<Arc<AppState>>,
+    State(state): State<AppState>,
     user: AuthUser,
     Path((id, email)): Path<(Uuid, String)>,
 ) -> Result<impl IntoResponse, ApiError> {
@@ -279,32 +264,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_role_accepts_known_roles() {
-        assert_eq!(parse_role("member"), Some(Role::Member));
-        assert_eq!(parse_role("owner"), Some(Role::Owner));
-    }
-
-    #[test]
-    fn parse_role_rejects_unknown_role() {
-        assert_eq!(parse_role("admin"), None);
-        assert_eq!(parse_role(""), None);
-        assert_eq!(parse_role("Owner"), None);
-    }
-
-    #[test]
-    fn owner_outranks_member() {
-        assert!(Role::Owner >= Role::Member);
-        assert!(Role::Owner >= Role::Owner);
-        assert!(Role::Member >= Role::Member);
-        assert!(!(Role::Member >= Role::Owner));
-    }
-
-    #[test]
-    fn normalize_email_trims_and_lowercases() {
-        assert_eq!(normalize_email("  Alice@Example.COM "), "alice@example.com");
-    }
-
-    #[test]
     fn validate_email_rejects_empty() {
         assert!(matches!(validate_email(""), Err(ApiError::BadRequest(_))));
     }
@@ -319,7 +278,7 @@ mod tests {
 
     #[test]
     fn validate_email_accepts_well_formed_address() {
-        assert!(validate_email("alice@example.com").is_ok());
+        validate_email("alice@example.com").expect("well-formed address");
     }
 
     #[test]
@@ -340,12 +299,12 @@ mod tests {
 
     #[test]
     fn decide_access_allows_member_on_member_op() {
-        assert!(decide_access(Some(Role::Member), Role::Member).is_ok());
+        decide_access(Some(Role::Member), Role::Member).expect("members may perform member ops");
     }
 
     #[test]
     fn decide_access_allows_owner_on_owner_op() {
-        assert!(decide_access(Some(Role::Owner), Role::Owner).is_ok());
+        decide_access(Some(Role::Owner), Role::Owner).expect("owners may perform owner ops");
     }
 
     #[test]
