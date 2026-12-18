@@ -23,6 +23,11 @@ server {
     ssl_protocols       TLSv1.2 TLSv1.3;
     ssl_ciphers         HIGH:!aNULL:!MD5;
 
+    # Optional site-specific locations served without a login, such as the
+    # public About/Privacy/Terms pages of a demo server (see deploy/demo/).
+    # Nothing is mounted here on a normal install.
+    include /etc/nginx/public.d/*.conf;
+
     # Vouch public endpoints
     location ~ ^/(auth|login|logout|static) {
         include /etc/nginx/snippets/proxy-common.conf;
