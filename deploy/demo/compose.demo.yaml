@@ -1,0 +1,10 @@
+# Additions for the public demo server (pocrdemo.org). Install this file as
+# compose.override.yaml next to the release bundle's compose.yaml, along with
+# the public/ directory, public-pages.conf and www-redirect.conf. Compose picks
+# the override up automatically.
+services:
+  nginx:
+    volumes:
+      - ./public:/usr/share/nginx/public:ro
+      - ./public-pages.conf:/etc/nginx/public.d/public-pages.conf:ro
+      - ./www-redirect.conf:/etc/nginx/conf.d/www-redirect.conf:ro
